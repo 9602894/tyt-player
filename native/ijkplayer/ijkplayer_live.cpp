@@ -1151,19 +1151,59 @@ static bool loadFragCache(LocalAvioState& st){
     (long long)count,exactDur);out(b);
   return true;
 }
-static void saveFragCache(const std::string& cacheDir,const std::string& path,
+// CreateDirectoryW does not create parents: when the cache
+// dir itself does not exist yet (CI harness passes a fresh
+// tmp dir; a first-run data dir may not exist either), the
+// single CreateDirectoryW(cacheDir\frag-index) fails and the
+// cache silently never lands -- second open then rescans
+// (CI run 52730733430: index done cache=1, no cache hit).
+// Create every component; existing components are fine.
+static bool ensureDirRecursive(const std::wstring& dir){
+  if(dir.empty())return false;
+  std::wstring cur;
+  size_t i=0;
+  // Keep drive ("C:\") / UNC ("\\srv\share\") roots intact:
+  // start creating after the root separator.
+  if(dir.size()>=3&&dir[1]==L':'&&(dir[2]==L'\\'||dir[2]==L'/'))i=3;
+  else if(dir.size()>=2&&dir[0]==L'\\'&&dir[1]==L'\\'){
+    size_t s1=dir.find(L'\\',2);
+    size_t s2=s1==std::wstring::npos?s1:dir.find(L'\\',s1+1);
+    i=s2==std::wstring::npos?dir.size():s2+1;
+  }
+  for(;i<=dir.size();i++){
+    if(i==dir.size()||dir[i]==L'\\'||dir[i]==L'/'){
+      if(i>0){
+        cur=dir.substr(0,i);
+        if(!CreateDirectoryW(cur.c_str(),nullptr)&&
+           GetLastError()!=ERROR_ALREADY_EXISTS)return false;
+      }
+    }
+  }
+  return true;
+}
+static bool saveFragCache(const std::string& cacheDir,const std::string& path,
                           int64_t size,int64_t mtime,double exactDur,
                           const std::vector<std::pair<double,int64_t>>& entries){
-  if(cacheDir.empty()||entries.empty())return;
+  if(cacheDir.empty()||entries.empty())return false;
   LocalAvioState tmp; tmp.cacheDir=cacheDir; tmp.pathUtf8=path;
   std::wstring wp=fragCachePath(tmp);
-  if(wp.empty())return;
+  if(wp.empty())return false;
   std::wstring dir=utf8ToWide(cacheDir+"\\frag-index");
-  CreateDirectoryW(dir.c_str(),nullptr);
+  if(!ensureDirRecursive(dir)){
+    char b[160];snprintf(b,sizeof b,
+      "frag index cache save failed stage=mkdir err=%lu",
+      (unsigned long)GetLastError());out(b);
+    return false;
+  }
   std::wstring wtmp=wp+L".tmp";
   HANDLE h=CreateFileW(wtmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,
                        FILE_ATTRIBUTE_NORMAL,nullptr);
-  if(h==INVALID_HANDLE_VALUE)return;
+  if(h==INVALID_HANDLE_VALUE){
+    char b[160];snprintf(b,sizeof b,
+      "frag index cache save failed stage=create err=%lu",
+      (unsigned long)GetLastError());out(b);
+    return false;
+  }
   std::vector<uint8_t> buf;
   auto put=[&](const void* p,size_t n){ const uint8_t* c=(const uint8_t*)p; buf.insert(buf.end(),c,c+n); };
   auto put64=[&](int64_t v){ put(&v,8); };
@@ -1174,9 +1214,16 @@ static void saveFragCache(const std::string& cacheDir,const std::string& path,
   for(auto& e:entries){ int64_t bits; memcpy(&bits,&e.first,8); put64(bits); put64(e.second); }
   DWORD wrote=0;
   bool ok=WriteFile(h,buf.data(),(DWORD)buf.size(),&wrote,nullptr)&&wrote==buf.size();
+  DWORD werr=ok?0:GetLastError();
   CloseHandle(h);
-  if(ok)MoveFileExW(wtmp.c_str(),wp.c_str(),MOVEFILE_REPLACE_EXISTING);
-  else DeleteFileW(wtmp.c_str());
+  if(ok)ok=MoveFileExW(wtmp.c_str(),wp.c_str(),MOVEFILE_REPLACE_EXISTING)!=0;
+  if(!ok){
+    DeleteFileW(wtmp.c_str());
+    char b[160];snprintf(b,sizeof b,
+      "frag index cache save failed stage=write err=%lu",
+      (unsigned long)(werr?werr:GetLastError()));out(b);
+  }
+  return ok;
 }
 static void startFragIndexer(const LocalAvioState& st){
   if(!st.fragNoMfra()||st.firstMoofOff<0||st.pathUtf8.empty())return;
@@ -1285,14 +1332,16 @@ static void startFragIndexer(const LocalAvioState& st){
       }
     }
     if(done){
-      saveFragCache(cacheDir,path,size,mtime,exactDur,entries);
+      // cache= reports the actual save result, not merely
+      // "cacheDir was passed" (that hid the mkdir failure).
+      bool saved=saveFragCache(cacheDir,path,size,mtime,exactDur,entries);
       bool current=false;
       { std::lock_guard<std::mutex>lk(g_curMtx); current=(g_curUrl==path); }
       if(current)g_durSec=exactDur;
       char b[256];snprintf(b,sizeof b,
         "frag index done entries=%zu dur=%.3f ms=%lld current=%d cache=%d",
         entries.size(),exactDur,(long long)((av_gettime()-t0)/1000),
-        current?1:0,cacheDir.empty()?0:1);out(b);
+        current?1:0,saved?1:0);out(b);
     }
   }).detach();
 }

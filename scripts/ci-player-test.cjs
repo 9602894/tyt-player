@@ -281,6 +281,16 @@ async function main() {
   const fnSeekLine = lines.slice(mark).find((l) => l.startsWith('frag seek '));
   assert(fnSeekLine, 'fragnomfra splice seek line missing');
   console.log(`[ci-player] fragnomfra seek+ended PASS pos=${perf.pos} ${fnSeekLine}`);
+  // Background index must have landed on disk (cache=1 is the
+  // actual save result; a missing cache dir once made the
+  // save silently fail while the log claimed cache=1).
+  const fnIdxDone = await waitFor((l) => l.startsWith('frag index done '),
+    20000, 'fragnomfra index done', 0);
+  assert(/cache=1/.test(fnIdxDone), 'fragnomfra index not cached: ' + fnIdxDone);
+  const fnCacheFiles = require('node:fs').readdirSync(path.join(fragCacheDir, 'frag-index'))
+    .filter((f) => f.endsWith('.idx'));
+  assert(fnCacheFiles.length === 1,
+    'fragnomfra cache file missing on disk: ' + fnCacheFiles.join(','));
   // Second open: background index cache must hit with exact duration.
   mark = lines.length;
   addon.load(files.fragnomfra, 'ijkplayer', 0, '', false, fragCacheDir);

@@ -215,6 +215,14 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('THREAD_PRIORITY_BELOW_NORMAL');
     expect(native).toContain('frag index cache hit entries=');
     expect(native).toContain('TYTFRAG1');
+    // Cache save must create the cache dir recursively (a
+    // fresh cacheDir made single CreateDirectoryW fail and
+    // the cache silently never landed, CI 52730733430) and
+    // cache= must report the actual save result.
+    expect(native).toContain('ensureDirRecursive(dir)');
+    expect(native).toContain('frag index cache save failed stage=');
+    expect(native).toContain('saved?1:0');
+    expect(ci).toContain('fragnomfra cache file missing on disk');
     expect(ctl).toContain('userDataDir()');
     // CI no-mfra sample gates seek collapse, estimate
     // duration, splice seek landing, ended, cache hit.
