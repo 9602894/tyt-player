@@ -2,12 +2,12 @@
 // player (dark + green, top bar, playlist panel, bottom controls);
 // no iQIYI trademark/logo/assets are used.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { displayName, isAudioPath, isHttpUrl, nextIndex, prevIndex, sortPlaylist } from '../shared/media';
+import { AUDIO_EXTS, MEDIA_EXTS, VIDEO_EXTS, displayName, isAudioPath, isHttpUrl, nextIndex, prevIndex, sortPlaylist } from '../shared/media';
 import { progressRatio, removeHistory, resumePosition, upsertHistory, type HistoryItem } from '../shared/history';
 import { cueAt, parseSrt, type Cue } from '../shared/srt';
 import { ASPECTS, SPEEDS, clampPos, formatTime, ratioOf } from '../shared/progress';
 
-interface PState { started: boolean; ended: boolean; error: string; url: string;
+interface PState { started: boolean; ended: boolean; error: string; url: string; audioOnly?: boolean;
   position: number; duration: number; seekable: boolean; live: boolean; buffered: number; paused: boolean }
 interface Prefs { volume: number; muted: boolean; speed: number; aspect: number; subtitleOn: boolean; playlistOpen: boolean }
 const EMPTY_STATE: PState = { started: false, ended: false, error: '', url: '', position: 0,
@@ -258,6 +258,11 @@ export default function App() {
     const paths = [...e.dataTransfer.files].map((f) => window.tyt.pathForFile(f)).filter(Boolean) as string[];
     if (!paths.length) return;
     const expanded = await window.tyt.expandPaths(paths) as string[];
+    if (!expanded.length) {
+      if (!stateRef.current.current)
+        setSt({ ...EMPTY_STATE, error: '拖入的文件里没有可播放的媒体（字幕文件请用「加载字幕」，文件夹里只收视频/音频格式）' });
+      return;
+    }
     addAndPlay(expanded);
   };
 
@@ -314,7 +319,7 @@ export default function App() {
               <div className="empty">
                 <div className="empty-icon">▶</div>
                 <div className="empty-title">tyt万能播放器</div>
-                <p>支持 MP4 / MKV / AVI / MOV / FLV / TS / WMV / RMVB / WebM 等视频，MP3 / FLAC 等音频，及网络视频 / m3u8</p>
+                <p>支持全部视频/音频格式：{VIDEO_EXTS.length} 种视频 + {AUDIO_EXTS.length} 种音频扩展名（MP4 / MKV / AVI / RMVB / TS / MP3 / FLAC / APE / DSD 等），及网络视频 / m3u8 / rtsp；清单外或无扩展名的文件也会尝试播放</p>
                 <button className="primary" onClick={async () => addAndPlay(await window.tyt.openFiles() as string[])}>打开文件</button>
                 <p className="hint">或把视频文件 / 文件夹拖到窗口里直接播放</p>
                 {history.length > 0 && (
@@ -335,7 +340,7 @@ export default function App() {
               </div>
             )}
             {playing && !st.started && !st.error && <div className="loading">正在打开…</div>}
-            {playing && isAudioPath(current) && st.started && (
+            {playing && (isAudioPath(current) || st.audioOnly) && st.started && (
               <div className="audio-cover"><div className="empty-icon">♪</div><div>{displayName(current)}</div></div>
             )}
             {st.error && (
@@ -446,7 +451,7 @@ export default function App() {
         <div className="modal-mask" onClick={() => setUrlOpen(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3>打开网址</h3>
-            <input autoFocus placeholder="http(s)://…/video.mp4 或 .m3u8" value={urlText}
+            <input autoFocus placeholder="http(s)://…/video.mp4、.m3u8、rtsp://… 或无扩展名的流地址" value={urlText}
               onChange={(e) => setUrlText(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && urlText.trim()) { setUrlOpen(false); addAndPlay([urlText.trim()]); } }} />
             <div className="modal-actions">
@@ -464,6 +469,7 @@ export default function App() {
             <p>版本提交：<code>{about.sha}</code>（{about.version}）</p>
             <p>发布页：{about.releaseUrl}</p>
             <p>内核：ijkplayer（程序内 libav 管线，硬解优先）。Windows 没有官方 ijkplayer 内核，本程序不是官方 ijkplayer，而是按 ijkplayer 方式实现的内置管线。</p>
+            <p>支持格式：全部视频/音频，共 {MEDIA_EXTS.length} 种扩展名（视频 {VIDEO_EXTS.length} 种、音频 {AUDIO_EXTS.length} 种、播放列表 {MEDIA_EXTS.length - VIDEO_EXTS.length - AUDIO_EXTS.length} 种）；清单外或无扩展名的文件也会按内容探测尝试播放，播不了会明确提示。文件夹扫描只收清单内媒体。</p>
             <p>网络：{proxyInfo}（自动跟随 Windows 系统代理，本地文件不走代理）</p>
             <p>数据目录：{about.dataDir}（卸载保留历史/播放列表）</p>
             <p>诊断日志：{about.logsDir}\player.log（播放卡顿时可直接回传）</p>

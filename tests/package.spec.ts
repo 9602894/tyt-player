@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { ASSOCIATED_EXTS, AUDIO_EXTS, MEDIA_EXTS, PLAYLIST_EXTS, VIDEO_EXTS } from '../src/shared/media';
 const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
 describe('product identity + single ijkplayer kernel', () => {
   const pkg = JSON.parse(read('package.json'));
@@ -25,6 +26,38 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(ctl).toContain("this.profile = 'ijkplayer'");
     expect(pkg.dependencies).not.toHaveProperty('hls.js');
     expect(pkg.dependencies).not.toHaveProperty('mpegts.js');
+  });
+  it('file associations == shared ASSOCIATED_EXTS (single source)', () => {
+    const assoc = pkg.build.fileAssociations.flatMap((f: { ext: string[] }) => f.ext);
+    expect([...assoc].sort()).toEqual([...ASSOCIATED_EXTS].sort());
+    expect(assoc.length).toBeGreaterThan(200);
+  });
+  it('every entry point uses the shared format lists', () => {
+    const main = read('src/main/index.ts');
+    for (const token of ['MEDIA_EXTS', 'VIDEO_EXTS', 'AUDIO_EXTS', 'PLAYLIST_EXTS',
+      'shouldAttemptPath', 'isScannableMediaPath', "'所有文件'"])
+      expect(main, token).toContain(token);
+    const ctl = read('src/main/player/PlayerController.ts');
+    expect(ctl).toContain('probeNetworkKind');
+    expect(ctl).toContain('sniffStreamKind');
+    expect(ctl).toContain('resolvePlaylistTarget');
+    const app = read('src/renderer/App.tsx');
+    expect(app).toContain('MEDIA_EXTS.length');
+    const native = read('native/ijkplayer/ijkplayer_live.cpp');
+    expect(native).not.toContain('url.find(".ts")'); // no extension hardcoding
+    expect(native).toContain('isRelay?av_find_input_format("mpegts"):nullptr');
+  });
+  it('README lists exactly the shared formats', () => {
+    const readme = read('README.md');
+    const line = (label: string) => {
+      const m = new RegExp(`- ${label}（\\d+ 种）：(.+)`).exec(readme);
+      expect(m, label).toBeTruthy();
+      return m![1].split(' / ').map((x) => x.trim().toLowerCase()).sort();
+    };
+    expect(line('视频')).toEqual([...VIDEO_EXTS].sort());
+    expect(line('音频')).toEqual([...AUDIO_EXTS].sort());
+    expect(line('播放列表')).toEqual([...PLAYLIST_EXTS].sort());
+    expect(MEDIA_EXTS.length).toBe(VIDEO_EXTS.length + AUDIO_EXTS.length + PLAYLIST_EXTS.length);
   });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');

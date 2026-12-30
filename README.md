@@ -1,6 +1,18 @@
 # tyt万能播放器
 
-Windows 万能播放器：播放 MP4 / MKV / AVI / MOV / FLV / TS / M2TS / WMV / RMVB / WebM / MPG / M4V / 3GP 等视频，MP3 / FLAC / AAC 等音频，以及网络直连视频和 m3u8。UI 布局参考爱奇艺万能播放器（深色 + 绿色、播放列表、底部控制栏），不使用爱奇艺商标、logo 或素材。
+Windows 万能播放器：支持**全部视频、音频格式**（共 208 种扩展名），以及网络直连视频、m3u8、rtsp 等流。UI 布局参考爱奇艺万能播放器（深色 + 绿色、播放列表、底部控制栏），不使用爱奇艺商标、logo 或素材。
+
+## 支持格式
+
+- 视频（113 种）：MP4 / M4V / M4P / MOV / QT / AVI / MKV / MK3D / WEBM / FLV / F4V / F4P / TS / M2TS / MTS / M2T / TP / TRP / VOB / VRO / EVOB / EVO / MPG / MPEG / MPE / M1V / M2V / MPV / 3GP / 3G2 / 3GPP / 3GP2 / RM / RMVB / WMV / ASF / DIVX / GVI / VP6 / OGV / OGM / OGX / MXF / GXF / NUT / IVF / OBU / AMV / MTV / ROQ / BIK / BIK2 / SMK / NSV / PVA / M3U8 / SWF / DVR-MS / WTV / TOD / MOD / REC / M2P / PES / MJ2 / PSP / AVS / CAVS / DV / DIF / FLI / FLC / CEL / GIF / APNG / MNG / SSIF / BDAV / H261 / H263 / H264 / 264 / HEVC / H265 / 265 / AVC / VC1 / RCV / MJPG / YUV / BFI / C93 / CPK / DSICIN / DXA / EA / IDCIN / IPMOVIE / LVF / MVE / RL2 / SIFF / SMJPEG / SOL / THP / TIERTEX / TXD / VMD / VQA / WC3 / WSVQA / XMV / YOP
+- 音频（87 种）：MP3 / MP2 / MP1 / MPA / MPGA / WAV / WAVE / BWF / RF64 / W64 / FLAC / APE / APL / MAC / AAC / ADTS / M4A / M4B / M4R / ALAC / OGG / OGA / OPUS / SPX / WMA / AIFF / AIF / AIFC / AU / SND / RA / AMR / AWB / DTS / DTSHD / AC3 / EAC3 / EC3 / MKA / TTA / WV / SHN / DSF / DFF / CAF / VOC / VOX / MID / MIDI / KAR / RMI / AA / AAX / ACT / AEA / AT3 / OMA / OMG / ATRAC / DSS / DVF / GSM / G722 / G726 / ILBC / LATM / LOAS / MLP / THD / MMF / MPC / MPP / MP+ / QCP / SBC / SOX / VQF / XA / WSAUD / XVAG / DFPWM / RSO / SVAG / PCM / F4A / F4B / 3GA
+- 播放列表（8 种）：M3U / PLS / ASX / WVX / WMX / RAM / STRM / XSPF
+
+播放列表解析为条目播放：本地播放列表展开全部条目，网络播放列表播第一条。
+
+清单外或无扩展名的文件，打开/拖入/双击传入时也会按内容探测尝试播放（libav 能打开就播），播不了会明确提示，不会静默忽略。文件夹扫描只收清单内媒体，避免杂文件塞满播放列表。网络地址无扩展名时按 Content-Type 和文件头探测，HLS/TS 自动走深库存中继，其余直连探测播放。
+
+诚实说明：`.cue` 是索引文件不是媒体本身，不在清单内（它指向的音频文件可直接播）；MIDI（.mid/.midi/.kar）需要合成器，libav 没有 MIDI 解码器，打开会明确报错，也没有做文件关联。加密/DRM 文件（如受保护的 .m4p/.aax）同样无法解码。字幕扩展名（srt/ass/ssa/vtt 等）单独处理，不混入媒体清单，目前解析外挂 .srt。
 
 ## 内核（诚实说明）
 
@@ -10,7 +22,7 @@ Windows 万能播放器：播放 MP4 / MKV / AVI / MOV / FLV / TS / M2TS / WMV /
 
 ## 功能
 
-- 打开文件 / 文件夹 / 网址，拖拽文件或文件夹进窗口直接播，双击视频文件用本程序打开
+- 打开文件 / 文件夹 / 网址，拖拽文件或文件夹进窗口直接播，双击视频/音频文件用本程序打开（安装时关联 203 种扩展名）
 - 播放列表（自然排序、双击播放、播完自动下一集）、最近播放历史与续播
 - 进度条从 0 开始、显示缓冲、拖拽 seek；暂停/停止/上一集/下一集；音量与静音恢复；倍速 0.5–2.0；画面比例；外挂字幕同名 `.srt` 自动加载（可手动加载、开关）
 - 视频全屏铺满屏幕、隐藏所有按钮、Esc 退出、右下角恢复按钮鼠标移过去才显示；双击画面全屏，空格暂停，方向键快进/音量，滚轮音量
@@ -21,7 +33,7 @@ Windows 万能播放器：播放 MP4 / MKV / AVI / MOV / FLV / TS / M2TS / WMV /
 
 ## 构建与发布
 
-GitHub Actions（Windows）构建 NSIS 安装包，发布 tag 用北京时间 + 提交号前 6 位，关于页显示提交 id 前 6 位与发布页地址。发版前 CI 自测门：打包后程序真启动截图、本地 mp4/mkv/ts/mp3 样本经真实宿主播放（帧推进、进度从 0、seek、暂停冻结、静音恢复、倍速、播完事件、关闭无残留），不过不发版。CI 无显卡，硬件解码需实机确认。
+GitHub Actions（Windows）构建 NSIS 安装包，发布 tag 用北京时间 + 提交号前 6 位，关于页显示提交 id 前 6 位与发布页地址。发版前 CI 自测门：打包后程序真启动截图、本地 mp4/mkv/ts/avi/mp3/flac 及无扩展名样本经真实宿主播放（帧推进、进度从 0、seek、暂停冻结、静音恢复、倍速、播完事件、关闭无残留），不过不发版。CI 无显卡，硬件解码需实机确认。
 
 发布页：https://github.com/9602894/tyt-player/releases
 

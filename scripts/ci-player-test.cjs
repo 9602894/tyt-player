@@ -1,7 +1,8 @@
 // CI ijkplayer addon test: load the PACKAGED ijkplayer-live.node in
 // the packaged Electron exe (ELECTRON_RUN_AS_NODE=1; the addon links
 // Electron node.lib and crashes under plain node.exe), init against
-// a real HWND, and play CI-generated local mp4/mkv/ts/mp3 samples.
+// a real HWND, and play CI-generated local mp4/mkv/ts/avi/mp3/flac
+// samples plus an extension-less .dat (mp4 content) sample.
 // Asserts: started + firstFrameMs, frames advance, position grows
 // from ~0, seekable+duration, pause freezes frames/position, seek
 // lands, 2x speed advances faster, audio-only mp3 starts and ends
@@ -12,9 +13,9 @@ const path = require('node:path');
 console.log(`[ci-player] host execPath=${process.execPath} electron=${process.versions.electron || 'none'}`);
 if (/node\.exe$/i.test(process.execPath)) { console.error('[ci-player] refusing plain node.exe host'); process.exit(2); }
 const addonPath = process.env.CI_NODE;
-const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3 };
-if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3) {
-  console.error('CI_NODE/CI_MP4/CI_MKV/CI_TS/CI_MP3 missing'); process.exit(2);
+const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3, avi: process.env.CI_AVI, flac: process.env.CI_FLAC, dat: process.env.CI_DAT };
+if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3 || !files.avi || !files.flac || !files.dat) {
+  console.error('CI_NODE/CI_MP4/CI_MKV/CI_TS/CI_MP3/CI_AVI/CI_FLAC/CI_DAT missing'); process.exit(2);
 }
 process.env.PATH = `${path.dirname(addonPath)};${process.env.PATH || ''}`;
 
@@ -115,8 +116,8 @@ async function main() {
   console.log(`[ci-player] speed 2x PASS rate=${rate.toFixed(2)}`);
   addon.speed(1);
 
-  // --- mkv + ts switch ---
-  for (const kind of ['mkv', 'ts']) {
+  // --- mkv + ts + avi + extension-less dat switch (all formats) ---
+  for (const kind of ['mkv', 'ts', 'avi', 'dat']) {
     mark = lines.length;
     addon.load(files[kind], 'ijkplayer', 0, '');
     await waitFor((l) => l.startsWith('started '), 20000, `${kind} started`, mark);
@@ -131,6 +132,14 @@ async function main() {
   console.log(`[ci-player] mp3 audio-only PASS ${aStarted}`);
   await waitFor((l) => l.startsWith('ended '), 30000, 'mp3 ended', mark);
   console.log('[ci-player] mp3 ended PASS (no replay loop)');
+
+  // --- flac audio-only + ended ---
+  mark = lines.length;
+  addon.load(files.flac, 'ijkplayer', 0, '');
+  const fStarted = await waitFor((l) => l.startsWith('started 0x0'), 20000, 'flac started', mark);
+  console.log(`[ci-player] flac audio-only PASS ${fStarted}`);
+  await waitFor((l) => l.startsWith('ended '), 30000, 'flac ended', mark);
+  console.log('[ci-player] flac ended PASS');
 
   // --- stop: no residual advance ---
   addon.load(files.mp4, 'ijkplayer', 0, '');

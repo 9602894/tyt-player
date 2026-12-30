@@ -566,7 +566,7 @@ static bool renderFrame(AVFrame* fr,bool vsync){
 // demux continuity rule absorbs the timestamp jump).
 static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
   nlog("ijkPlayerRun begin");
-  bool isLocal=url.find("://")==std::string::npos;
+  bool isLocal=url.find("://")==std::string::npos||url.rfind("file:",0)==0;
   int maxRetries=isLocal?3:20;
   int retries=0; bool bigProbe=false; bool ended=false;
   while(gen==g_gen.load()&&!g_quit.load()&&retries<maxRetries){
@@ -589,8 +589,13 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     // reopening with identical probe parameters deterministically
     // failed again, ending audio=0. Escalate probe on retry: first
     // attempt stays fast, a no-audio reopen probes 1M/1s.
-    bool isRelay=url.find("127.0.0.1")!=std::string::npos;
-    bool isTs=url.find(".ts")!=std::string::npos;
+    // Only OUR relay URL (127.0.0.1/.../ts/<token>.ts) is known
+    // MPEG-TS. Everything else -- local files of any extension or
+    // none, direct network streams -- is probed by libav from
+    // content, so misnamed/extension-less media still plays and a
+    // ".ts" substring in a path/query cannot force the wrong
+    // demuxer (all-formats support, 2026-12-30).
+    bool isRelay=url.find("127.0.0.1")!=std::string::npos&&url.find("/ts/")!=std::string::npos;
     if(isLocal){
       // Local file: direct libav open, no relay, no proxy, no
       // reconnect churn. Probe enough for mkv/mp4 track tables;
@@ -621,9 +626,10 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     av_dict_set(&opt,"fflags","+nobuffer+genpts+discardcorrupt",0);
     out("step open");
     auto openT0=av_gettime();
-    // Relay/direct .ts is always MPEG-TS (HLS relay concatenates TS
+    // Relay stream is always MPEG-TS (HLS relay concatenates TS
     // segments): naming the demuxer skips format probing entirely.
-    const AVInputFormat* fmt=isTs?av_find_input_format("mpegts"):nullptr;
+    // Direct/local sources pass nullptr and probe by content.
+    const AVInputFormat* fmt=isRelay?av_find_input_format("mpegts"):nullptr;
     int openErr=avformat_open_input(&ic,url.c_str(),fmt,&opt);
     av_dict_free(&opt);
     if(openErr<0){char eb[128];av_strerror(openErr,eb,sizeof eb);
@@ -657,6 +663,8 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     // No audio after a real find_stream_info = genuinely silent
     // file (accept); only escalate probe when info was skipped.
     if(vi>=0&&ai<0&&!didFindInfo&&!bigProbe){avformat_close_input(&ic);out("error no audio stream in probe, reopen bigProbe");bigProbe=true;Sleep(100);retries++;continue;}
+    if(vi>=0&&(ic->streams[vi]->disposition&AV_DISPOSITION_ATTACHED_PIC)){
+      out("attached cover picture ignored, audio-only"); vi=-1; }
     if(vi<0)out("audio-only source (no video stream)");
     bigProbe=false; // next reconnect starts fast again
     AVCodecContext* vc=nullptr; bool hw=false;
@@ -721,7 +729,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       if(seekable){
         int64_t ts=llround(seekSec*AV_TIME_BASE)+(ic->start_time!=AV_NOPTS_VALUE?ic->start_time:0);
         int sr=avformat_seek_file(ic,-1,INT64_MIN,ts,INT64_MAX,0);
-        if(sr<0)sr=av_seek_frame(ic,vi,llround(seekSec/av_q2d(ic->streams[vi]->time_base))+startTb[0],AVSEEK_FLAG_BACKWARD);
+        if(sr<0){int si2=vi>=0?vi:ai; if(si2>=0)sr=av_seek_frame(ic,si2,llround(seekSec/av_q2d(ic->streams[si2]->time_base))+startTb[vi>=0?0:1],AVSEEK_FLAG_BACKWARD);}
         char b[128];snprintf(b,sizeof b,"seek target=%.3f result=%d",seekSec,sr);out(b);
         if(sr<0)g_posSec=0;
       }else{
@@ -960,7 +968,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       av_packet_unref(pkt);
     }
     av_packet_free(&pkt); vq.setEof(); aq.setEof();
-    bool finite=durSec>0;
+    bool finite=durSec>0||isLocal; // local EOF never replays, even with unknown duration
     if(vth.joinable())vth.join();
     if(rth.joinable())rth.join();
     if(ath.joinable())ath.join();
@@ -977,8 +985,8 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     }
   }
   if(gen==g_gen.load()&&!g_quit.load()&&!ended)
-    out(isLocal?"error-final cannot open/play this file (codec or file damaged)"
-               :"error-final stream failed after retries");
+    out(isLocal?"error-final 无法打开或播放这个文件（格式不支持或文件已损坏）"
+               :"error-final 网络流多次重试后仍无法播放");
 }
 
 // ---- N-API surface. Window created on the Electron main thread

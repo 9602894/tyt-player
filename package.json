@@ -2,7 +2,7 @@
   "name": "tyt-player",
   "version": "1.0.0",
   "private": true,
-  "description": "tyt万能播放器 - ijkplayer 内核万能播放器 (mp4/mkv/ts/m3u8 等)",
+  "description": "tyt万能播放器 - ijkplayer 内核，支持全部视频/音频格式（208 种扩展名）",
   "type": "module",
   "main": "dist/main.cjs",
   "author": "tyt",
@@ -42,7 +42,24 @@
     "asarUnpack": ["resources/**", "node_modules/koffi/**"],
     "compression": "maximum",
     "fileAssociations": [
-      { "ext": ["mp4", "mkv", "avi", "mov", "flv", "ts", "m2ts", "wmv", "rmvb", "webm", "mpg", "mpeg", "m4v", "3gp", "mp3", "flac", "aac", "wav", "ogg", "m4a"],
+      { "ext": [
+        "mp4", "m4v", "m4p", "mov", "qt", "avi", "mkv", "mk3d", "webm", "flv", "f4v", "f4p", "ts", "m2ts",
+        "mts", "m2t", "tp", "trp", "vob", "vro", "evob", "evo", "mpg", "mpeg", "mpe", "m1v", "m2v", "mpv",
+        "3gp", "3g2", "3gpp", "3gp2", "rm", "rmvb", "wmv", "asf", "divx", "gvi", "vp6", "ogv", "ogm", "ogx",
+        "mxf", "gxf", "nut", "ivf", "obu", "amv", "mtv", "roq", "bik", "bik2", "smk", "nsv", "pva", "m3u8",
+        "swf", "dvr-ms", "wtv", "tod", "mod", "rec", "m2p", "pes", "mj2", "psp", "avs", "cavs", "dv", "dif",
+        "fli", "flc", "cel", "gif", "apng", "mng", "ssif", "bdav", "h261", "h263", "h264", "264", "hevc",
+        "h265", "265", "avc", "vc1", "rcv", "mjpg", "yuv", "bfi", "c93", "cpk", "dsicin", "dxa", "ea",
+        "idcin", "ipmovie", "lvf", "mve", "rl2", "siff", "smjpeg", "sol", "thp", "tiertex", "txd", "vmd",
+        "vqa", "wc3", "wsvqa", "xmv", "yop", "mp3", "mp2", "mp1", "mpa", "mpga", "wav", "wave", "bwf",
+        "rf64", "w64", "flac", "ape", "apl", "mac", "aac", "adts", "m4a", "m4b", "m4r", "alac", "ogg",
+        "oga", "opus", "spx", "wma", "aiff", "aif", "aifc", "au", "snd", "ra", "amr", "awb", "dts", "dtshd",
+        "ac3", "eac3", "ec3", "mka", "tta", "wv", "shn", "dsf", "dff", "caf", "voc", "vox", "aa", "aax",
+        "act", "aea", "at3", "oma", "omg", "atrac", "dss", "dvf", "gsm", "g722", "g726", "ilbc", "latm",
+        "loas", "mlp", "thd", "mmf", "mpc", "mpp", "qcp", "sbc", "sox", "vqf", "xa", "wsaud", "xvag",
+        "dfpwm", "rso", "svag", "pcm", "f4a", "f4b", "3ga", "m3u", "pls", "asx", "wvx", "wmx", "ram",
+        "strm", "xspf"
+        ],
         "name": "tyt万能播放器媒体文件", "role": "Viewer" }
     ],
     "win": {

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { displayName, extOf, isAudioPath, isHlsUrl, isMediaPath, isTsUrl, naturalCompare, nextIndex, prevIndex, sortPlaylist } from '../src/shared/media';
+import {
+  ASSOCIATED_EXTS, AUDIO_EXTS, MEDIA_EXTS, PLAYLIST_EXTS, SUBTITLE_EXTS, VIDEO_EXTS,
+  displayName, extOf, isAudioPath, isHlsUrl, isMediaPath, isNetworkUrl, isPlaylistPath,
+  isScannableMediaPath, isSubtitlePath, isTsUrl, isVideoPath, naturalCompare, nextIndex,
+  parsePlaylistEntries, prevIndex, shouldAttemptPath, sniffStreamKind, sortPlaylist,
+} from '../src/shared/media';
 
 describe('media kinds', () => {
   it('recognizes video/audio formats', () => {
@@ -17,6 +22,99 @@ describe('media kinds', () => {
     expect(displayName('https://x.com/a/b%20c.mp4?t=1')).toBe('b c.mp4');
   });
 });
+
+describe('all formats (user: 要全部视频。音频格式)', () => {
+  it('list is exhaustive, deduped, video/audio disjoint', () => {
+    expect(VIDEO_EXTS.length).toBeGreaterThanOrEqual(110);
+    expect(AUDIO_EXTS.length).toBeGreaterThanOrEqual(85);
+    expect(new Set(MEDIA_EXTS).size).toBe(MEDIA_EXTS.length);
+    expect(VIDEO_EXTS.filter((e) => AUDIO_EXTS.includes(e))).toEqual([]);
+    expect(MEDIA_EXTS.length).toBe(VIDEO_EXTS.length + AUDIO_EXTS.length + PLAYLIST_EXTS.length);
+  });
+  it('obscure video containers are in', () => {
+    for (const e of ['qt','f4v','mts','tp','trp','vob','mpe','m1v','m2v','mpv','ogv','ogm','mxf','gxf',
+      'nut','ivf','amv','mtv','roq','bik','smk','nsv','pva','dvr-ms','wtv','tod','h264','hevc','swf','divx'])
+      expect(isVideoPath(`x.${e}`), e).toBe(true);
+  });
+  it('obscure audio formats are in', () => {
+    for (const e of ['wave','ape','m4b','oga','opus','wma','aiff','aif','au','snd','ra','amr','awb',
+      'dts','ac3','eac3','mka','mp2','tta','wv','shn','dsf','dff','caf','voc','vox','mid','midi','kar','alac','spx'])
+      expect(isAudioPath(`x.${e}`), e).toBe(true);
+  });
+  it('playlists recognized, subtitles and cue are not media', () => {
+    for (const e of ['m3u','pls','asx','wvx','wmx','ram','strm']) {
+      expect(isPlaylistPath(`x.${e}`), e).toBe(true);
+      expect(isMediaPath(`x.${e}`), e).toBe(true);
+      expect(isScannableMediaPath(`x.${e}`), e).toBe(false); // folder scan skips playlists
+    }
+    for (const e of SUBTITLE_EXTS) {
+      expect(isMediaPath(`x.${e}`), e).toBe(false);
+      expect(isSubtitlePath(`x.${e}`), e).toBe(true);
+      expect(shouldAttemptPath(`x.${e}`), e).toBe(false);
+    }
+    expect(isMediaPath('album.cue')).toBe(false); // index, not media
+    expect(isMediaPath('photo.jpg')).toBe(false);
+    expect(isScannableMediaPath('a.mp4')).toBe(true);
+    expect(isScannableMediaPath('a.flac')).toBe(true);
+    expect(isScannableMediaPath('a.txt')).toBe(false);
+  });
+  it('case-insensitive, double extension not misjudged', () => {
+    expect(isMediaPath('A.RMVB')).toBe(true);
+    expect(isAudioPath('A.FlAc')).toBe(true);
+    expect(extOf('movie.mp4.backup')).toBe('backup');
+    expect(isMediaPath('movie.mp4.backup')).toBe(false);
+    expect(extOf('noext')).toBe('');
+    expect(extOf('http://x/live?file=a.m3u8')).toBe('');
+  });
+  it('unknown / extension-less explicit paths are attempted', () => {
+    expect(shouldAttemptPath('D:\\v\\movie.dat')).toBe(true);
+    expect(shouldAttemptPath('D:\\v\\movie')).toBe(true);
+    expect(shouldAttemptPath('movie.mp4.backup')).toBe(true);
+    expect(shouldAttemptPath('https://x/stream')).toBe(true);
+    expect(shouldAttemptPath('rtsp://cam/live')).toBe(true);
+    expect(isNetworkUrl('rtsp://cam/live')).toBe(true);
+    expect(shouldAttemptPath('')).toBe(false);
+  });
+  it('file associations cover media except undecodable MIDI', () => {
+    for (const e of ['mp4','rmvb','bik','flac','dsf','ape','m3u','strm'])
+      expect(ASSOCIATED_EXTS, e).toContain(e);
+    for (const e of ['mid','midi','kar','txt','jpg','srt','cue'])
+      expect(ASSOCIATED_EXTS, e).not.toContain(e);
+  });
+  it('ts relay kinds + query strings', () => {
+    expect(isTsUrl('https://x/a.mts?t=1')).toBe(true);
+    expect(isTsUrl('https://x/a.mp4')).toBe(false);
+    expect(isHlsUrl('https://x/a.m3u')).toBe(false);
+  });
+});
+
+describe('playlist parsing', () => {
+  it('m3u / pls / asx / ram / strm entries', () => {
+    expect(parsePlaylistEntries('#EXTM3U\n#EXTINF:-1,a\nsong1.mp3\nhttp://x/b.flac\n', 'm3u'))
+      .toEqual(['song1.mp3', 'http://x/b.flac']);
+    expect(parsePlaylistEntries('[playlist]\nFile1=a.mp3\nTitle1=x\nFile2=http://x/b.ogg\n', 'pls'))
+      .toEqual(['a.mp3', 'http://x/b.ogg']);
+    expect(parsePlaylistEntries('<asx><entry><ref href="http://x/v.wmv"/></entry></asx>', 'asx'))
+      .toEqual(['http://x/v.wmv']);
+    expect(parsePlaylistEntries('http://x/a.rm --stop--\n', 'ram')).toEqual(['http://x/a.rm']);
+    expect(parsePlaylistEntries('http://x/live.m3u8\n', 'strm')).toEqual(['http://x/live.m3u8']);
+  });
+});
+
+describe('extension-less network sniffing', () => {
+  it('content-type and magic bytes', () => {
+    const enc = new TextEncoder();
+    expect(sniffStreamKind('application/vnd.apple.mpegurl', new Uint8Array())).toBe('hls');
+    expect(sniffStreamKind('video/mp2t', new Uint8Array())).toBe('ts');
+    expect(sniffStreamKind('', enc.encode('#EXTM3U\n#EXT-X-VERSION:3\n'))).toBe('hls');
+    const ts = new Uint8Array(564); ts[0] = 0x47; ts[188] = 0x47; ts[376] = 0x47;
+    expect(sniffStreamKind('application/octet-stream', ts)).toBe('ts');
+    const m2ts = new Uint8Array(600); m2ts[4] = 0x47; m2ts[196] = 0x47;
+    expect(sniffStreamKind('', m2ts)).toBe('ts');
+    expect(sniffStreamKind('video/mp4', enc.encode('....ftypisom'))).toBeNull();
+  });
+});
+
 describe('playlist ordering', () => {
   it('natural sort ep2 < ep10, dedupe', () => {
     const list = sortPlaylist(['D:\\s\\ep10.mp4', 'D:\\s\\ep2.mp4', 'D:\\s\\ep1.mp4', 'D:\\s\\ep2.mp4']);

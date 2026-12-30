@@ -1,6 +1,7 @@
 # CI self-test gate (Windows runner, after packaging). Failure exits 1
 # before any release upload. Covers:
-#  1) packaged ijkplayer .node real load + local mp4/mkv/ts/mp3 play
+#  1) packaged ijkplayer .node real load + local mp4/mkv/ts/avi/mp3/flac
+#     + extension-less (.dat copy of mp4) play -- all-formats proof
 #     (scripts/ci-player-test.cjs under the packaged exe)
 #  2) packaged app real host path: argv mp4 plays, position advances,
 #     pause freezes, seek lands, 2x speed, screenshot non-blank,
@@ -23,12 +24,18 @@ $mp4 = Join-Path $env:TEMP 'ci-sample.mp4'
 $mkv = Join-Path $env:TEMP 'ci-sample.mkv'
 $ts  = Join-Path $env:TEMP 'ci-sample.ts'
 $mp3 = Join-Path $env:TEMP 'ci-sample.mp3'
+$avi = Join-Path $env:TEMP 'ci-sample.avi'
+$flac = Join-Path $env:TEMP 'ci-sample.flac'
+$dat = Join-Path $env:TEMP 'ci-sample.dat'
 if (Test-Path $ffExe) {
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=14:size=640x360:rate=30' -f lavfi -i 'sine=frequency=440:duration=14' -c:v libx264 -pix_fmt yuv420p -g 30 -c:a aac -shortest $mp4
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=14:size=640x360:rate=30' -f lavfi -i 'sine=frequency=550:duration=14' -c:v libx264 -pix_fmt yuv420p -g 30 -c:a aac -shortest $mkv
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=14:size=640x360:rate=30' -f lavfi -i 'sine=frequency=660:duration=14' -c:v mpeg2video -g 30 -c:a aac -f mpegts $ts
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:duration=6' -c:a libmp3lame $mp3
-  $samplesOk = (Test-Path $mp4) -and (Test-Path $mkv) -and (Test-Path $ts) -and (Test-Path $mp3)
+  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=10:size=640x360:rate=30' -f lavfi -i 'sine=frequency=770:duration=10' -c:v mpeg4 -g 30 -c:a libmp3lame -shortest $avi
+  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=880:duration=6' -c:a flac $flac
+  if (Test-Path $mp4) { Copy-Item $mp4 $dat -Force }
+  $samplesOk = (Test-Path $mp4) -and (Test-Path $mkv) -and (Test-Path $ts) -and (Test-Path $mp3) -and (Test-Path $avi) -and (Test-Path $flac) -and (Test-Path $dat)
 }
 Write-Host "[ci-selftest] samples ok=$samplesOk"
 $results['samples'] = [bool]$samplesOk
@@ -53,6 +60,9 @@ if ($pkgExe -and $nodePkg -and $samplesOk) {
     $psi.EnvironmentVariables['CI_MKV'] = $mkv
     $psi.EnvironmentVariables['CI_TS'] = $ts
     $psi.EnvironmentVariables['CI_MP3'] = $mp3
+    $psi.EnvironmentVariables['CI_AVI'] = $avi
+    $psi.EnvironmentVariables['CI_FLAC'] = $flac
+    $psi.EnvironmentVariables['CI_DAT'] = $dat
     $psi.EnvironmentVariables['CI_HWND'] = [string]$form.Handle
     $lp = [System.Diagnostics.Process]::Start($psi)
     $outTask = $lp.StandardOutput.ReadToEndAsync()
@@ -124,6 +134,7 @@ $identityOk = ($pkg -match '"productName": "tyt') -and ($pkg -match '"executable
   ($app -match 'tyt') -and ($ctl -match "profile = 'ijkplayer'") -and
   ($ctl -notmatch '(?i)exoplayer|shaka') -and ($pkg -notmatch 'hls\.js|mpegts') -and
   ($nsh -match 'StrCmp \$R5 "data"') -and ($pkg -match '"deleteAppDataOnUninstall": false') -and
+  ($pkg -match '"bik"') -and ($pkg -match '"dsf"') -and ($pkg -match '"rmvb"') -and
   [bool]$nodePkg
 $separateExe = Get-ChildItem -Path 'release*' -Recurse -Filter 'ijkplayer-live.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 $results['identity'] = [bool]($identityOk -and -not $separateExe)

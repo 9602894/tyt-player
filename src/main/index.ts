@@ -1,12 +1,14 @@
 // tyt万能播放器 main process: one window, ijkplayer kernel in-process.
 import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { PlayerController, type PlayerRect } from './player/PlayerController';
 import { initDataDir, logsDir } from './util/paths';
 import { loadStore, saveStore } from './store';
 import { initProxy, proxyView, setProxyLogger, setSystemProxyResolver } from './net/proxy';
-import { isMediaPath, sortPlaylist, MEDIA_EXTS } from '../shared/media';
+import { extOf, isNetworkUrl, isPlaylistPath, isScannableMediaPath, isSubtitlePath,
+  parsePlaylistEntries, shouldAttemptPath, sortPlaylist,
+  AUDIO_EXTS, MEDIA_EXTS, PLAYLIST_EXTS, VIDEO_EXTS } from '../shared/media';
 import { subtitleCandidates } from '../shared/srt';
 
 declare const BUILD_SHA: string;
@@ -19,21 +21,37 @@ let win: BrowserWindow | null = null;
 let pendingOpen: string[] = [];
 
 function argvMedia(argv: string[]): string[] {
-  return argv.filter((a) => !a.startsWith('-') && (isMediaPath(a) || /^https?:\/\//i.test(a))
-    && (existsSync(a) || /^https?:\/\//i.test(a)));
+  // Explicitly passed files are attempted whatever their extension
+  // (or none): libav probes content. Only the exe/app path itself,
+  // flags and subtitle files are excluded.
+  return argv.filter((a) => a && !a.startsWith('-') && a !== process.execPath
+    && a !== app.getAppPath() && !isSubtitlePath(a)
+    && (isNetworkUrl(a) || existsSync(a)));
 }
 function expandPaths(paths: string[]): string[] {
   const out: string[] = [];
-  const walk = (p: string, depth: number) => {
+  const walk = (p: string, depth: number, direct: boolean) => {
     if (depth > 6) return;
+    if (isNetworkUrl(p)) { out.push(p); return; }
     try {
       const st = statSync(p);
       if (st.isDirectory()) {
-        for (const name of readdirSync(p)) walk(join(p, name), depth + 1);
-      } else if (isMediaPath(p)) out.push(p);
-    } catch { if (isMediaPath(p)) out.push(p); }
+        // Folder scan: listed media only, no junk, no playlists
+        // (their entries duplicate the same files).
+        for (const name of readdirSync(p)) walk(join(p, name), depth + 1, false);
+      } else if (direct && isPlaylistPath(p)) {
+        // .m3u/.pls/.asx/.ram/.strm/...: expand to entries,
+        // resolved relative to the playlist file.
+        const entries = parsePlaylistEntries(readFileSync(p, 'utf8'), extOf(p));
+        for (const e of entries) {
+          walk(isNetworkUrl(e) || isAbsolute(e) ? e : resolve(dirname(p), e), depth + 1, true);
+        }
+      } else if (direct ? shouldAttemptPath(p) : isScannableMediaPath(p)) {
+        out.push(p);
+      }
+    } catch { if (direct && shouldAttemptPath(p)) out.push(p); }
   };
-  for (const p of paths) { if (/^https?:\/\//i.test(p)) out.push(p); else walk(p, 0); }
+  for (const p of paths) walk(p, 0, true);
   return sortPlaylist(out);
 }
 
@@ -52,7 +70,7 @@ function createWindow(): void {
       controller.preload();
       if (win) void controller.prewarm(win, { x: 0, y: 0, w: 640, h: 360 }).catch(() => undefined);
     }, 600);
-    if (pendingOpen.length) { win?.webContents.send('app:openPaths', pendingOpen); pendingOpen = []; }
+    if (pendingOpen.length) { win?.webContents.send('app:openPaths', expandPaths(pendingOpen)); pendingOpen = []; }
     void runSelfTest();
   });
   win.on('enter-full-screen', () => win?.webContents.send('win:fullscreenChanged', true));
@@ -92,11 +110,17 @@ ipcMain.handle('app:about', () => ({ name: 'tyt万能播放器', sha: SHA.slice(
   releaseUrl: RELEASE_URL, version: app.getVersion(), dataDir: initDataDir(), logsDir: logsDir() }));
 ipcMain.handle('app:proxy', () => proxyView());
 ipcMain.handle('app:openLogDir', () => { void shell.openPath(logsDir()); });
-const mediaFilter = [{ name: '视频/音频文件', extensions: MEDIA_EXTS }, { name: '所有文件', extensions: ['*'] }];
+const mediaFilter = [
+  { name: `全部视频/音频文件 (${MEDIA_EXTS.length} 种格式)`, extensions: MEDIA_EXTS },
+  { name: `视频文件 (${VIDEO_EXTS.length} 种)`, extensions: VIDEO_EXTS },
+  { name: `音频文件 (${AUDIO_EXTS.length} 种)`, extensions: AUDIO_EXTS },
+  { name: '播放列表', extensions: PLAYLIST_EXTS },
+  { name: '所有文件', extensions: ['*'] },
+];
 ipcMain.handle('dialog:openFiles', async () => {
   if (!win) return [];
   const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'], filters: mediaFilter });
-  return r.canceled ? [] : sortPlaylist(r.filePaths);
+  return r.canceled ? [] : expandPaths(r.filePaths);
 });
 ipcMain.handle('dialog:openFolder', async () => {
   if (!win) return [];

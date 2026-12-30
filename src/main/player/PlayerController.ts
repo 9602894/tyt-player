@@ -6,13 +6,14 @@
 // deep stock) because libav's own HTTP stack gets throttled by
 // those sources; direct network video passes the system proxy
 // to libav. No separate process, picture embedded in the window.
-import { appendFile, appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync } from 'node:fs';
+import { appendFile, appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { createServer, type Server as HttpServer, type ServerResponse } from 'node:http';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { net, type BrowserWindow } from 'electron';
 import { logsDir, resourcesDir, hwndOf } from '../util/paths';
 import { proxyFor } from '../net/proxy';
-import { isHttpUrl, isHlsUrl, isTsUrl } from '../../shared/media';
+import { extOf, isHttpUrl, isHlsUrl, isMediaPath, isNetworkUrl, isPlaylistPath, isTsUrl,
+  parsePlaylistEntries, sniffStreamKind } from '../../shared/media';
 import { parseHlsWindow, hlsSeekSeq, hlsSeqBaseSec, hlsStartSeq, slideWindowAnchor, nativeEpochBase, tsRangeTotal, NO_SEEK, type LiveSeekState, type HlsWindow, type HlsWindowAnchor } from './liveSeek';
 import { PartScheduler, hlsDeliveryAction, hlsPrefetchAhead } from './relaySchedule';
 export interface PlayerRect { x: number; y: number; w: number; h: number }
@@ -62,7 +63,7 @@ interface LibavAddon {
   stop(): void; dispose(): void;
 }
 export interface PlayerState {
-  started: boolean; ended: boolean; error: string; url: string;
+  started: boolean; ended: boolean; error: string; url: string; audioOnly: boolean;
   position: number; duration: number; seekable: boolean; live: boolean;
   buffered: number; paused: boolean;
 }
@@ -82,6 +83,7 @@ export class PlayerController {
   private buffered = 0;
   private endedFlag = false;
   private errorMsg = '';
+  private audioOnly = false;
   private preloadState: 'idle'|'running'|'done' = 'idle';
   private preloadPromise: Promise<void> | null = null;
   private preloadResolve: (() => void) | null = null;
@@ -151,7 +153,7 @@ export class PlayerController {
     } catch { /* ignore */ }
   }
   state(): PlayerState {
-    return { started: this.started, ended: this.endedFlag, error: this.errorMsg, url: this.url,
+    return { started: this.started, ended: this.endedFlag, error: this.errorMsg, url: this.url, audioOnly: this.audioOnly,
       position: this.seekState.position, duration: this.seekState.duration,
       seekable: this.seekState.seekable, live: this.seekState.live,
       buffered: this.buffered, paused: this.paused };
@@ -282,6 +284,7 @@ export class PlayerController {
       this.addon.init(hwnd, hidden, (line) => {
         this.L(line);
         if (line.startsWith('started ')) { this.started = true; this.endedFlag = false; this.errorMsg = '';
+          this.audioOnly = line.startsWith('started 0x0');
           // Audio-only: hide native black picture so renderer cover shows.
           try { if (line.startsWith('started 0x0')) this.addon?.hide(); else this.addon?.show(); } catch { /* ignore */ }
           this.emit(); }
@@ -331,11 +334,14 @@ export class PlayerController {
     return this.addon;
   }
   async start(win: BrowserWindow, url: string, rect: PlayerRect, seekSec = 0): Promise<{ session: number }> {
-    const target = String(url || '').trim();
+    let target = String(url || '').trim();
     if (!target) throw new Error('播放地址为空');
+    if (/^file:\/\//i.test(target)) {
+      try { target = decodeURIComponent(new URL(target).pathname).replace(/^\/(?=[a-zA-Z]:)/, ''); } catch { /* keep as-is */ }
+    }
     this.win = win; this.rect = rect; this.url = target; this.started = false;
     this.nativePos = 0; this.tsTotalBytes = 0; this.paused = false; this.buffered = 0;
-    this.endedFlag = false; this.errorMsg = ''; this.posDisplayAtFirst = seekSec;
+    this.endedFlag = false; this.errorMsg = ''; this.audioOnly = false; this.posDisplayAtFirst = seekSec;
     this.hlsAnchor = null; this.posEpochBase = null; this.posDisplayAtFirst = 0;
     this.bindWindowMove(win);
     this.seekState = { ...NO_SEEK };
@@ -360,12 +366,30 @@ export class PlayerController {
     // sequentially on one connection; the browser was smooth because it
     // downloads segments in parallel. HLS relay fetches 5 segments
     // in parallel and serves concatenated TS to the plugin.
+    // Playlist/metafile (.m3u/.pls/.asx/.ram/.strm/...): resolve to
+    // its first entry (local files are normally expanded to the
+    // full playlist earlier; this covers network playlists and
+    // stored-history entries). .m3u8 is HLS, handled below.
+    const requestedTarget = target;
+    target = await this.resolvePlaylistTarget(target);
+    if (this.url !== requestedTarget) return { session: this.session }; // superseded
+    this.url = target;
     let playTarget = target;
     let relayPromise: Promise<string> | null = null;
-    // Local files: direct libav open (fastest start, no relay).
+    // Local files: direct libav open (fastest start, no relay),
+    // whatever the extension -- libav probes content.
     // Network ts/m3u8: relay. Other network video: direct + proxy.
-    if (isHlsUrl(target) || isTsUrl(target)) {
-      const kind = isHlsUrl(target) ? 'hls' : 'ts';
+    // Network URL with no/unknown extension: sniff Content-Type +
+    // first bytes so extension-less HLS/TS still gets the relay;
+    // anything else probes fine in libav directly.
+    let relayKind: 'hls' | 'ts' | null = isHlsUrl(target) ? 'hls' : isTsUrl(target) ? 'ts' : null;
+    if (!relayKind && isHttpUrl(target) && !isMediaPath(target)) {
+      relayKind = await this.probeNetworkKind(target);
+      if (relayKind) this.L(`无扩展名网络流探测为 ${relayKind}，走中继`);
+      if (this.url !== target) return { session: this.session };
+    }
+    if (relayKind) {
+      const kind = relayKind;
       // Prefetch the new channel BEFORE stopping the old one: the
       // old kernel keeps playing its ~8s of queued packets while
       // the relay pre-buffers (startRelay aborts the old upstream
@@ -420,12 +444,60 @@ export class PlayerController {
     // and async-stops the old player on its loader thread. The
     // extra stop() hid the window (black flash) and queued a
     // second stop ahead of the load on every switch.
-    this.profile = 'ijkplayer' + (isHlsUrl(target) ? '-hls' : '');
+    this.profile = 'ijkplayer' + (relayKind === 'hls' ? '-hls' : '');
     const proxy = isHttpUrl(target) && !relayPromise ? proxyFor(target) : '';
     this.L(`内核=ijkplayer profile=${this.profile} seek=${seekSec} proxy=${proxy ? 'system' : 'direct'}`);
     addon.load(playTarget, this.profile, relayPromise ? 0 : seekSec, proxy); // native thread; returns immediately
     this.emit();
     return { session: this.session };
+  }
+
+  // Fetch at most maxBytes of a URL head (Range request, abort
+  // past the cap so a server ignoring Range cannot stream a whole
+  // movie into memory). Used for playlist + stream sniffing.
+  private fetchHead(target: string, maxBytes: number, timeoutMs: number):
+      Promise<{ buf: Buffer; contentType: string }> {
+    return new Promise((resolve) => {
+      const parts: Buffer[] = []; let total = 0; let contentType = ''; let done = false;
+      let up: { abort: () => void } | null = null;
+      const finish = () => { if (!done) { done = true; resolve({ buf: Buffer.concat(parts), contentType }); } };
+      up = this.upstream(target, (d) => {
+        parts.push(d); total += d.length;
+        if (total >= maxBytes) { try { up?.abort(); } catch { /* ignore */ } finish(); }
+      }, finish, {
+        headers: { Range: `bytes=0-${maxBytes - 1}` },
+        onResponse: (_st, hdrs) => { contentType = String(hdrs['content-type'] || ''); },
+      });
+      setTimeout(() => { try { up?.abort(); } catch { /* ignore */ } finish(); }, timeoutMs);
+    });
+  }
+  private async probeNetworkKind(target: string): Promise<'hls' | 'ts' | null> {
+    try {
+      const { buf, contentType } = await this.fetchHead(target, 8192, 2500);
+      return sniffStreamKind(contentType, buf);
+    } catch { return null; }
+  }
+  private async resolvePlaylistTarget(target: string, depth = 0): Promise<string> {
+    if (depth > 3 || !isPlaylistPath(target)) return target;
+    try {
+      let text = '';
+      if (isHttpUrl(target)) {
+        text = (await this.fetchHead(target, 512 * 1024, 8000)).buf.toString('utf8');
+      } else if (!isNetworkUrl(target) && existsSync(target)) {
+        text = readFileSync(target, 'utf8');
+      } else return target;
+      const entries = parsePlaylistEntries(text, extOf(target));
+      if (!entries.length) return target;
+      const first = entries[0];
+      const resolved = isNetworkUrl(first) || isAbsolute(first) ? first
+        : isHttpUrl(target) ? new URL(first, target).href
+        : join(target.replace(/[\\/][^\\/]*$/, ''), first);
+      this.L(`播放列表 ${extOf(target)} 解析到条目: ${resolved.slice(0, 80)}`);
+      return this.resolvePlaylistTarget(resolved, depth + 1);
+    } catch (e) {
+      this.L(`播放列表解析失败，按原地址尝试: ${e instanceof Error ? e.message : e}`);
+      return target;
+    }
   }
   private ensureRelayServer(): Promise<number> {
     if (this.relayServer && this.relayPort > 0) return Promise.resolve(this.relayPort);
