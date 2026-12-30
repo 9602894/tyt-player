@@ -292,7 +292,7 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(app).toContain('e.preventDefault(); e.stopPropagation();');
     expect(app).toContain('window.innerWidth - 176');
     expect(app).toContain("'修改备注…' : '备注…'");
-    expect(app).toContain('>清除备注</button>');
+    expect(app).toContain('<span className="ctx-label">清除备注</span>');
     // Editor is a renderer modal: pre-hide + gate effect, so
     // the picture never covers it; empty save clears.
     expect(app).toContain('await window.tyt.setModal(true); // pre-hide picture, no covered flash');
@@ -370,6 +370,52 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(css).toContain('border-radius: 16px');
     expect(css).toContain('border-radius: 18px');
     expect(css).toContain('background: #636366');
+  });
+  it('新图标 dark-glass squircle, 不要绿色 (user 20:28)', () => {
+    const app = read('src/renderer/App.tsx');
+    const css = read('src/renderer/styles.css');
+    const main = read('src/main/index.ts');
+    const ps1 = read('scripts/ci-selftest.ps1');
+    const script = read('scripts/make-icon.py');
+    // Chosen artwork #2 (dark graphite glass + glowing blue
+    // triangle) is the source; script crops/masks/resizes it.
+    expect(script).toContain('icon-source.webp');
+    expect(script).toContain('[16, 24, 32, 48, 64, 128, 256]');
+    const srcBytes = readFileSync(new URL('../build/icon-source.webp', import.meta.url));
+    expect(srcBytes.length).toBeGreaterThan(10000);
+    const ico = readFileSync(new URL('../build/icon.ico', import.meta.url));
+    expect(ico.readUInt16LE(0)).toBe(0); // ICONDIR reserved
+    expect(ico.readUInt16LE(2)).toBe(1); // type: icon
+    expect(ico.readUInt16LE(4)).toBe(7); // 16..256, 7 sizes
+    for (const png of ['build/icon.png', 'resources/icon.png',
+      'src/renderer/assets/icon.png']) {
+      const b = readFileSync(new URL(`../${png}`, import.meta.url));
+      expect(b.subarray(1, 4).toString()).toBe('PNG');
+      expect(b.length).toBeGreaterThan(5000);
+    }
+    // Same artwork in exe (builder icon), window, top bar,
+    // empty state and About; no green-era mark left.
+    expect(pkg.build.win.icon).toBe('build/icon.ico');
+    expect(main).toContain("'resources', 'icon.png'");
+    expect(app).toContain("from './assets/icon.png'");
+    expect(app).toContain('className="logo-icon"');
+    expect(app).toContain('className="empty-icon"');
+    expect(app).toContain('className="about-icon"');
+    expect(app).not.toContain('logo-mark');
+    expect(css).not.toContain('#00be06');
+    // Menu/UI refinement: pop/sheet/toast motion, aligned
+    // icon+check columns, reduced-motion respect.
+    expect(css).toContain('@keyframes menu-pop');
+    expect(css).toContain('@keyframes sheet-in');
+    expect(css).toContain('@keyframes search-pop');
+    expect(css).toContain('.ctx-icon, .ctx-check');
+    expect(css).toContain('prefers-reduced-motion');
+    expect(app).toContain('ctx-icon');
+    expect(app).toContain('ctx-check');
+    // CI screenshot gate: blue accent present, green residue ~0.
+    expect(ps1).toContain('$accentBlue');
+    expect(ps1).toContain('$greenResidue -le 5');
+    expect(ps1).not.toContain('$green++');
   });
   it('列表下拉 custom popover, readable names (user 19:12)', () => {
     const app = read('src/renderer/App.tsx');

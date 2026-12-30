@@ -427,3 +427,132 @@ input[type="text"]:focus, .modal input:focus {
 /* 拖拽排序 feedback in the playlist panel. */
 .panel-item.dragging { opacity: .45; }
 .panel-item.drag-over { box-shadow: inset 0 2px 0 var(--accent); }
+
+/* 精致化 pass (user 2026-12-30 20:28: 菜单和ui优化一下。做到
+   跟苹果一样精致 + new dark-glass icon, 不要绿色): macOS
+   Sonoma/Sequoia menu + sheet behaviour -- menus pop in with
+   a short scale/fade from their anchor, sheets rise and fade,
+   toasts slide up, menu rows are 28px with an aligned icon /
+   checkmark column and rounded accent hover, disabled rows
+   dim without hover, hairline separators inset like macOS.
+   Motion is transform/opacity only (compositor-cheap, never
+   janks playback) and respects prefers-reduced-motion. */
+:root {
+  --ease-out: cubic-bezier(.22, 1, .36, 1);
+  --ease-pop: cubic-bezier(.2, 1.25, .36, 1);
+}
+::selection { background: rgba(10, 132, 255, .45); }
+input { caret-color: var(--accent); }
+
+@keyframes menu-pop {
+  from { opacity: 0; transform: scale(.96) translateY(-3px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes sheet-in {
+  from { opacity: 0; transform: scale(.965) translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes mask-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(8px) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes search-pop {
+  from { opacity: 0; transform: translateX(-50%) scale(.97) translateY(-3px); }
+  to { opacity: 1; transform: translateX(-50%); }
+}
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+.ctx-menu, .pop-menu {
+  transform-origin: top left;
+  animation: menu-pop .16s var(--ease-pop);
+  border-radius: 13px; padding: 6px;
+  box-shadow: var(--shadow-pop), inset 0 1px 0 rgba(255, 255, 255, .09);
+}
+.pop-menu { transform-origin: top center; }
+.search-results {
+  animation: search-pop .18s var(--ease-pop);
+  transform-origin: top center;
+}
+.modal-mask { animation: mask-in .18s ease; }
+.modal { animation: sheet-in .24s var(--ease-out); }
+.toast { animation: toast-in .22s var(--ease-out); }
+.empty > * { animation: rise-in .35s var(--ease-out) both; }
+.empty > *:nth-child(2) { animation-delay: .04s; }
+.empty > *:nth-child(3) { animation-delay: .08s; }
+.empty > *:nth-child(4) { animation-delay: .12s; }
+.empty > *:nth-child(5) { animation-delay: .16s; }
+
+/* Menu rows: fixed height, icon/check columns aligned, label
+   flexes, shortcut (when present) right-aligned and dimmed --
+   the macOS menu grid. Hover is a rounded accent pill inset
+   from the menu edge, not a full-bleed bar. */
+.ctx-menu button, .pop-item {
+  min-height: 28px; padding: 5px 10px; border-radius: 7px;
+  gap: 8px; line-height: 1.25; letter-spacing: .1px;
+  transition: background .08s ease, color .08s ease;
+}
+.ctx-menu button:disabled, .pop-item:disabled {
+  opacity: .38; background: none; cursor: default;
+}
+.ctx-icon, .ctx-check {
+  width: 18px; flex: none; text-align: center;
+  font-size: 13px; color: var(--text-2);
+}
+.ctx-check { color: var(--accent); font-weight: 700; }
+.ctx-menu button:hover:not(:disabled) .ctx-icon,
+.ctx-menu button:hover:not(:disabled) .ctx-check { color: #fff; }
+.ctx-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctx-shortcut { flex: none; color: var(--text-3); font-size: 12px; }
+.ctx-menu button:hover:not(:disabled) .ctx-shortcut { color: rgba(255, 255, 255, .8); }
+.ctx-sep { margin: 6px 10px; }
+.ctx-head { padding: 6px 10px 3px; text-transform: none; }
+
+/* Icon placements: same dark-glass artwork as the exe icon. */
+.logo { display: flex; align-items: center; gap: 9px; }
+.logo-icon { border-radius: 6px; box-shadow: 0 2px 8px rgba(0, 0, 0, .5); }
+.empty-icon {
+  width: 96px; height: 96px; border-radius: 24px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, .55), 0 0 0 .5px rgba(255, 255, 255, .08);
+  background: none; border: none; line-height: normal;
+}
+.audio-cover .empty-icon {
+  display: flex; align-items: center; justify-content: center;
+  font-size: 42px; color: var(--accent-hover);
+  background: radial-gradient(120% 120% at 30% 20%, #2a2a36 0%, #101016 70%);
+  border: .5px solid var(--hairline-strong);
+}
+.about-head { display: flex; align-items: center; gap: 14px; margin-bottom: 6px; }
+.about-head h3 { margin: 0; font-size: 20px; }
+.about-icon { border-radius: 14px; box-shadow: 0 8px 24px rgba(0, 0, 0, .5); }
+
+/* Button hierarchy + control micro-detail. */
+button { transition: background .14s ease, color .14s ease,
+  transform .06s ease, box-shadow .14s ease; }
+button.primary:active:not(:disabled) { transform: scale(.97); filter: brightness(.94); }
+.top-actions button { font-weight: 500; }
+.control-row button { font-weight: 500; }
+.play-btn { border-radius: 980px; }
+.panel-tabs button { transition: background .16s ease, color .16s ease; }
+.panel-item, .recent-item, .search-item {
+  transition: background .12s ease;
+}
+.panel-item:active { background: rgba(120, 120, 128, .28); }
+.panel-item.current { box-shadow: inset 0 0 0 .5px rgba(10, 132, 255, .45); }
+.seek-thumb { transition: transform .12s ease; }
+.seek:hover .seek-thumb { transform: translateX(-50%) scale(1.25); }
+.volume::-webkit-slider-thumb { transition: transform .12s ease; }
+.volume:hover::-webkit-slider-thumb { transform: scale(1.18); }
+.search-box { transition: background .16s ease, box-shadow .16s ease; }
+.modal-actions button { font-weight: 500; min-width: 76px; }
+.modal-actions button.primary { font-weight: 600; }
+.info-row { padding: 9px 2px; }
+::-webkit-scrollbar-thumb { border: 1px solid transparent; background-clip: padding-box; }
+
+@media (prefers-reduced-motion: reduce) {
+  .ctx-menu, .pop-menu, .search-results, .modal, .modal-mask,
+  .toast, .empty > * { animation: none; }
+  * { transition-duration: .01ms !important; }
+}

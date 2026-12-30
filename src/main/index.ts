@@ -133,6 +133,10 @@ function createWindow(): void {
   win = new BrowserWindow({
     width: 1180, height: 720, minWidth: 760, minHeight: 480,
     title: 'tyt万能播放器', backgroundColor: '#0b0b0f', show: false,
+    // Window/taskbar icon: the dark-glass squircle the user
+    // picked (20:28, 不要绿色); exe/installer/file-association
+    // icons come from build/icon.ico via electron-builder.
+    icon: join(__dirname, '..', 'resources', 'icon.png'),
     autoHideMenuBar: true,
     webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false },
   });
@@ -731,7 +735,7 @@ async function runSelfTest(): Promise<void> {
     // shown while paused) + mousemove poke. capturePage cannot see
     // the native owned-popup picture (that area is black), so the
     // CI check judges the renderer chrome: top bar, controls,
-    // panel, green accent, text. Capturing mid-playback with
+    // panel, blue accent, text. Capturing mid-playback with
     // auto-hidden controls left almost only black + dark bars
     // (CI 2026-12-30: colors=8 at coarse sampling).
     await js(`window.__tyt.pause(); window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }))`);

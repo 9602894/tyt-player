@@ -161,17 +161,20 @@ $mp4Fwd
       # pixels, dark-UI
       # coverage, and non-dark content in the top bar and bottom
       # controls regions (selftest pauses before capture so the
-      # controls are visible). White blank fails green/dark,
-      # black blank fails green/light/regions, bare background
-      # fails green/light.
-      $colors = @{}; $sampled = 0; $green = 0; $light = 0; $dark = 0
+      # controls are visible). White blank fails accent/dark,
+      # black blank fails accent/light/regions, bare background
+      # fails accent/light.
+      $colors = @{}; $sampled = 0; $accentBlue = 0; $greenResidue = 0; $light = 0; $dark = 0
       $topContent = 0; $bottomContent = 0
       for ($x = 0; $x -lt $bmp.Width; $x += 5) {
         for ($y = 0; $y -lt $bmp.Height; $y += 5) {
           $px = $bmp.GetPixel($x, $y)
           $colors[$px.ToArgb()] = 1; $sampled++
           $lum = 0.2126 * $px.R + 0.7152 * $px.G + 0.0722 * $px.B
-          if ($px.B -gt 110 -and $px.B -gt $px.R + 40 -and $px.B -gt $px.G + 20) { $green++ }
+          if ($px.B -gt 110 -and $px.B -gt $px.R + 40 -and $px.B -gt $px.G + 20) { $accentBlue++ }
+          # No green residue (user 20:28 不要绿色): green-dominant
+          # pixels must be ~zero in the chrome + new dark-glass icon.
+          if ($px.G -gt 110 -and $px.G -gt $px.R + 40 -and $px.G -gt $px.B + 40) { $greenResidue++ }
           if ($px.R -gt 170 -and $px.G -gt 170 -and $px.B -gt 170) { $light++ }
           if ($lum -lt 45) { $dark++ }
           if ($lum -ge 45) {
@@ -182,10 +185,10 @@ $mp4Fwd
       }
       $darkFrac = if ($sampled) { $dark / $sampled } else { 0 }
       $shotOk = ($bmp.Width -gt 400) -and ($bmp.Height -gt 300) -and
-        ($colors.Count -ge 20) -and ($green -ge 30) -and ($light -ge 30) -and
+        ($colors.Count -ge 20) -and ($accentBlue -ge 30) -and ($greenResidue -le 5) -and ($light -ge 30) -and
         ($darkFrac -gt 0.3) -and ($darkFrac -lt 0.98) -and
         ($topContent -ge 20) -and ($bottomContent -ge 20)
-      Write-Host "[ci-selftest] screenshot $($bmp.Width)x$($bmp.Height) colors=$($colors.Count) accent=$green light=$light darkFrac=$([math]::Round($darkFrac,3)) top=$topContent bottom=$bottomContent ok=$shotOk"
+      Write-Host "[ci-selftest] screenshot $($bmp.Width)x$($bmp.Height) colors=$($colors.Count) accent=$accentBlue greenResidue=$greenResidue light=$light darkFrac=$([math]::Round($darkFrac,3)) top=$topContent bottom=$bottomContent ok=$shotOk"
       $bmp.Dispose()
       Copy-Item $shotPng 'ci-smoke.png' -Force
     }

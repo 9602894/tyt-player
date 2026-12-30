@@ -18,6 +18,7 @@ import { PLAY_MODE_LABEL, cyclePlayMode, manualNext, nextOnEnded,
   sanitizePlayMode, type PlayMode } from '../shared/playMode';
 import { cueAt, parseSrt, type Cue } from '../shared/srt';
 import { ASPECTS, SPEEDS, clampPos, formatTime, ratioOf } from '../shared/progress';
+import appIconUrl from './assets/icon.png';
 
 interface MediaInfo { format: string; videoCodec: string; width: number; height: number;
   audioCodec: string; sampleRate: number; channels: number }
@@ -28,6 +29,17 @@ interface Prefs { volume: number; muted: boolean; speed: number; aspect: number;
   playlistOpen: boolean; playMode: PlayMode }
 const EMPTY_STATE: PState = { started: false, ended: false, error: '', url: '', position: 0,
   duration: 0, seekable: false, live: false, buffered: 0, paused: false, info: null };
+// App icon (user 2026-12-30 20:28: 换一个好看的图标。不要绿色。
+// 苹果化; picked candidate #2, dark graphite-glass squircle +
+// glowing blue play triangle): same artwork everywhere --
+// build/icon.ico (exe/installer/file associations),
+// resources/icon.png (window/taskbar), and this asset for the
+// top bar, empty state and About logo. Source + processing:
+// build/icon-source.webp + scripts/make-icon.py.
+function AppIcon(props: { size: number; className?: string }) {
+  return <img className={props.className} src={appIconUrl} alt=""
+    width={props.size} height={props.size} draggable={false} />;
+}
 function formatBytes(n: number): string {
   if (!(n > 0)) return '未知';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -741,7 +753,7 @@ export default function App() {
       onDragLeave={() => setDragOver(false)} onDrop={onDrop}>
       {!fullscreen && (
         <header className="topbar">
-          <div className="logo"><span className="logo-mark">▶</span> tyt万能播放器</div>
+          <div className="logo"><AppIcon size={24} className="logo-icon" /> tyt万能播放器</div>
           <div className="search-wrap" ref={searchRef}>
             <div className={`search-box${searchFocused ? ' focused' : ''}`}>
               <span className="search-icon">⌕</span>
@@ -827,7 +839,7 @@ export default function App() {
             style={fullscreen && restoreVisible ? { marginBottom: 44 } : undefined}>
             {!playing && (
               <div className="empty">
-                <div className="empty-icon">▶</div>
+                <AppIcon size={96} className="empty-icon" />
                 <div className="empty-title">tyt万能播放器</div>
                 <p>支持全部视频/音频格式：{VIDEO_EXTS.length} 种视频 + {AUDIO_EXTS.length} 种音频扩展名（MP4 / MKV / AVI / RMVB / TS / MP3 / FLAC / APE / DSD 等），及网络视频 / m3u8 / rtsp；清单外或无扩展名的文件也会尝试播放</p>
                 <button className="primary" onClick={async () => void handleExpand(await window.tyt.openFiles() as ExpandResult, true)}>打开文件</button>
@@ -1051,18 +1063,24 @@ export default function App() {
         <div className="ctx-menu" style={{ left: ctxMenu.x, top: ctxMenu.y }}
           onClick={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
           <button onClick={() => void openRemarkEditor(ctxMenu.path)}>
-            {remarkOf(remarks, ctxMenu.path) ? '修改备注…' : '备注…'}</button>
+            <span className="ctx-icon">✎</span>
+            <span className="ctx-label">{remarkOf(remarks, ctxMenu.path) ? '修改备注…' : '备注…'}</span></button>
           {remarkOf(remarks, ctxMenu.path) && (
             <button onClick={() => {
               saveRemarks(setRemark(stateRef.current.remarks, ctxMenu.path, ''));
               setCtxMenu(null);
-            }}>清除备注</button>
+            }}><span className="ctx-icon">✕</span>
+              <span className="ctx-label">清除备注</span></button>
           )}
-          <button onClick={() => void openInfoSheet(ctxMenu.path)}>媒体信息</button>
+          <button onClick={() => void openInfoSheet(ctxMenu.path)}>
+            <span className="ctx-icon">ⓘ</span>
+            <span className="ctx-label">媒体信息</span></button>
           <button disabled={isNetworkUrl(ctxMenu.path)}
             title={isNetworkUrl(ctxMenu.path) ? '网络视频没有本地目录'
               : '在资源管理器中打开所在文件夹并选中该文件'}
-            onClick={() => void showFolder(ctxMenu.path)}>显示所在目录</button>
+            onClick={() => void showFolder(ctxMenu.path)}>
+            <span className="ctx-icon">↗</span>
+            <span className="ctx-label">显示所在目录</span></button>
           <div className="ctx-sep" />
           <div className="ctx-head">添加到列表</div>
           {playlists.map((l) => {
@@ -1072,7 +1090,8 @@ export default function App() {
                 onClick={() => {
                   savePlaylists(addToList(stateRef.current.playlists, l.id, ctxMenu.item));
                   setCtxMenu(null);
-                }}>{has ? '✓ ' : ''}<span className="ctx-list-name">{l.name}</span></button>
+                }}><span className="ctx-check">{has ? '✓' : ''}</span>
+                  <span className="ctx-list-name">{l.name}</span></button>
             );
           })}
         </div>
@@ -1173,7 +1192,8 @@ export default function App() {
       {about && (
         <div className="modal-mask" onClick={() => setAbout(null)}>
           <div className="modal about" onClick={(e) => e.stopPropagation()}>
-            <h3>tyt万能播放器</h3>
+            <div className="about-head"><AppIcon size={56} className="about-icon" />
+              <h3>tyt万能播放器</h3></div>
             <p>版本提交：<code>{about.sha}</code>（{about.version}）</p>
             <p>发布页：{about.releaseUrl}</p>
             <p>内核：ijkplayer（程序内 libav 管线，硬解优先）。Windows 没有官方 ijkplayer 内核，本程序不是官方 ijkplayer，而是按 ijkplayer 方式实现的内置管线。</p>
