@@ -705,6 +705,22 @@ static PrefetchVirtualMemoryFn resolvePrefetch(){
     if(k)fn=(PrefetchVirtualMemoryFn)GetProcAddress(k,"PrefetchVirtualMemory"); }
   return fn;
 }
+// SEH guards in POD-only helpers: MSVC C2712 forbids __try in
+// functions requiring object unwinding (prefetchLocalRange owns
+// a std::vector scratch), so the guarded touch/memcpy live here
+// with pointer/length params only. Guards stay: a downloading
+// file truncated under the mapping must fault to EOF/break,
+// never crash.
+static bool sehTouchPage(const uint8_t* p){
+  __try{ volatile uint8_t v=*p; (void)v; }
+  __except(EXCEPTION_EXECUTE_HANDLER){ return false; }
+  return true;
+}
+static bool sehMemcpy(void* dst,const void* src,size_t n){
+  __try{ memcpy(dst,src,n); }
+  __except(EXCEPTION_EXECUTE_HANDLER){ return false; }
+  return true;
+}
 // Sequentially warm the range starting at off, length len,
 // into the page cache. mmap:
 // PrefetchVirtualMemory + touch one byte per page IN ORDER
@@ -725,14 +741,11 @@ static int64_t prefetchLocalRange(LocalAvioState& st,int64_t off,int64_t len,boo
       fn(GetCurrentProcess(),1,&r,0);
     }
     if(touch){
-      volatile uint8_t sink=0;
       long long page=0;
       for(int64_t p=pageOff;p<pageEnd;p+=4096,page++){
         if((page&255)==0&&localAvioInterrupted(&st))break;
-        __try{ sink^=st.view[p]; }
-        __except(EXCEPTION_EXECUTE_HANDLER){ break; }
+        if(!sehTouchPage(st.view+p))break;
       }
-      (void)sink;
     }
     return pageEnd-pageOff;
   }
@@ -755,9 +768,7 @@ static int64_t prefetchLocalRange(LocalAvioState& st,int64_t off,int64_t len,boo
 static bool readLocalAt(LocalAvioState& st,int64_t off,uint8_t* buf,int n){
   if(off<0||off+n>st.size)return false;
   if(st.view){
-    __try{ memcpy(buf,st.view+off,(size_t)n); }
-    __except(EXCEPTION_EXECUTE_HANDLER){ return false; }
-    return true;
+    return sehMemcpy(buf,st.view+off,(size_t)n);
   }
   LARGE_INTEGER dist; dist.QuadPart=off;
   if(!SetFilePointerEx(st.h,dist,nullptr,FILE_BEGIN))return false;
@@ -839,8 +850,7 @@ static int localAvioRead(void* opaque,uint8_t* buf,int bufSize){
     if(st->pos>=st->size)return AVERROR_EOF;
     int64_t avail=st->size-st->pos;
     int n=(int)std::min<int64_t>(bufSize,avail);
-    __try{ memcpy(buf,st->view+st->pos,(size_t)n); }
-    __except(EXCEPTION_EXECUTE_HANDLER){ return AVERROR_EOF; }
+    if(!sehMemcpy(buf,st->view+st->pos,(size_t)n))return AVERROR_EOF;
     st->pos+=n; st->bytesRead+=n; st->prevReadEnd=st->pos;
     return n;
   }
