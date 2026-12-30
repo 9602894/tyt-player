@@ -436,6 +436,23 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(app).toContain('快捷键一览');
     expect(app).toContain('Ctrl+S');
   });
+  it('显示所在目录 right-click opens folder selecting file (user 19:19)', () => {
+    const app = read('src/renderer/App.tsx');
+    const main = read('src/main/index.ts');
+    // One shared ctx menu for playlist/history/recent/search/title.
+    expect(app).toContain('显示所在目录');
+    expect(app).toContain('showFolder(ctxMenu.path)');
+    expect(app).toContain('disabled={isNetworkUrl(ctxMenu.path)}');
+    expect(app).toContain('网络视频没有本地目录');
+    expect((app.match(/openCtxMenu\(e,/g) || []).length).toBeGreaterThanOrEqual(5);
+    // Main: select existing file, else open parent, else say so;
+    // CI mocks the shell call and asserts the click reached it.
+    expect(main).toContain('showFolderPlan(p, !!p && existsSync(p)');
+    expect(main).toContain('shell.showItemInFolder(plan.target)');
+    expect(main).toContain('shell.openPath(plan.target)');
+    expect(main).toContain("'show-folder:ok'");
+    expect(main).toContain("'show-folder-menu'");
+  });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');
     expect(read('src/renderer/App.tsx')).toContain('不是官方 ijkplayer');

@@ -4,7 +4,7 @@
 // bar, playlist panel, bottom controls. Style only -- no Apple
 // trademark/logo/assets are used.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AUDIO_EXTS, MEDIA_EXTS, VIDEO_EXTS, displayName, isAudioPath, isHttpUrl, prevIndex, sortPlaylist } from '../shared/media';
+import { AUDIO_EXTS, MEDIA_EXTS, VIDEO_EXTS, displayName, isAudioPath, isHttpUrl, isNetworkUrl, prevIndex, sortPlaylist } from '../shared/media';
 import { progressRatio, removeHistory, resumePosition, upsertHistory, type HistoryItem } from '../shared/history';
 import { pruneFeedback } from '../shared/prune';
 import { displayLabel, remarkOf, remarkTooltip, setRemark, type Remarks } from '../shared/remarks';
@@ -545,6 +545,21 @@ export default function App() {
     closeSearch(true);
     void play(hit.path);
   }, [closeSearch, play]);
+  // 显示所在目录 (user 2026-12-30 19:19): click opens the
+  // video's folder in Explorer with the file selected. Only
+  // feedback-worthy outcomes toast (file gone -> folder opened,
+  // folder gone / network -> why not); a clean open needs no
+  // toast, Explorer itself is the feedback. Playback untouched.
+  const showFolder = async (path: string) => {
+    setCtxMenu(null);
+    const r = await window.tyt.showInFolder(path) as
+      { ok: boolean; message: string };
+    if (r && r.message) {
+      setToast({ text: r.message, path: '', ok: r.ok });
+      if (toastTimer.current) window.clearTimeout(toastTimer.current);
+      toastTimer.current = window.setTimeout(() => setToast(null), 8000);
+    }
+  };
   const openInfoSheet = async (path: string) => {
     setCtxMenu(null);
     const stat = await window.tyt.statFile(path) as
@@ -561,7 +576,7 @@ export default function App() {
     e.preventDefault(); e.stopPropagation();
     setCtxMenu({ path,
       x: Math.max(8, Math.min(e.clientX, window.innerWidth - 176)),
-      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 320)) });
+      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 360)) });
   };
   useEffect(() => {
     if (!ctxMenu) return;
@@ -918,6 +933,10 @@ export default function App() {
             }}>清除备注</button>
           )}
           <button onClick={() => void openInfoSheet(ctxMenu.path)}>媒体信息</button>
+          <button disabled={isNetworkUrl(ctxMenu.path)}
+            title={isNetworkUrl(ctxMenu.path) ? '网络视频没有本地目录'
+              : '在资源管理器中打开所在文件夹并选中该文件'}
+            onClick={() => void showFolder(ctxMenu.path)}>显示所在目录</button>
           <div className="ctx-sep" />
           <div className="ctx-head">添加到列表</div>
           {playlists.map((l) => {
@@ -1035,7 +1054,7 @@ export default function App() {
             <p>数据目录：{about.dataDir}（卸载保留历史/播放列表）</p>
             <p>诊断日志：{about.logsDir}\player.log（播放卡顿时可直接回传）</p>
             <p>截图：播放中点「📷 截图」或按 Ctrl+S，当前画面按视频原始分辨率存为 PNG 到图片/tyt-player，文件名带片名（备注优先）和时间；外挂字幕正在显示时会一并截入。</p>
-            <p>搜索：顶栏搜索框按备注名/文件名/路径找所有列表与历史里的视频，点击直接播放。播放模式：控制栏切换顺序/列表循环/单曲循环/随机。播放列表条目可拖拽排序，右键可看媒体信息。</p>
+            <p>搜索：顶栏搜索框按备注名/文件名/路径找所有列表与历史里的视频，点击直接播放。播放模式：控制栏切换顺序/列表循环/单曲循环/随机。播放列表条目可拖拽排序，右键可看媒体信息、显示所在目录（打开文件夹并选中视频）。</p>
             <h3 className="about-sub">快捷键一览</h3>
             <div className="shortcut-rows">
               {([

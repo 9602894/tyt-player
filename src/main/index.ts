@@ -13,6 +13,7 @@ import { extOf, isNetworkUrl, isPlaylistPath, isScannableMediaPath, isSubtitlePa
 import { subtitleCandidates } from '../shared/srt';
 import { pruneDeadHistory, pruneDeadPaths } from '../shared/prune';
 import { shotFileName } from '../shared/screenshot';
+import { showFolderPlan } from '../shared/showFolder';
 import type { HistoryItem } from '../shared/history';
 
 declare const BUILD_SHA: string;
@@ -256,8 +257,32 @@ ipcMain.handle('player:screenshot', (_e, label: string) => {
       error: `截图失败（${e instanceof Error ? e.message : String(e)}）` };
   }
 });
-ipcMain.handle('app:showInFolder', (_e, path: string) => {
-  if (path) shell.showItemInFolder(String(path));
+// 显示所在目录 (user 2026-12-30 19:19): right-click a video,
+// click, and Explorer opens its folder with the file selected
+// (not just path text). File deleted/moved -> open the parent
+// folder and say so; folder gone too / network URL -> explicit
+// message, never a silent no-op. Also used by the screenshot
+// toast's 打开所在文件夹 (existing PNG -> show-item, as before).
+// CI self-test mocks the shell call itself (no real Explorer
+// window) and asserts the click reached this layer.
+const ciShowFolderCalls: string[] = [];
+ipcMain.handle('app:showInFolder', async (_e, path: string) => {
+  const p = String(path || '');
+  const plan = showFolderPlan(p, !!p && existsSync(p),
+    (d) => !!d && existsSync(d));
+  if (plan.action === 'network' || plan.action === 'missing')
+    return { ok: false, action: plan.action, message: plan.message };
+  if (process.env.TYT_CI_SELFTEST) {
+    ciShowFolderCalls.push(plan.target);
+    return { ok: true, action: plan.action, message: plan.message, ciMock: true };
+  }
+  if (plan.action === 'show-item') shell.showItemInFolder(plan.target);
+  else {
+    const err = await shell.openPath(plan.target);
+    if (err) return { ok: false, action: plan.action,
+      message: `打开目录失败：${err}` };
+  }
+  return { ok: true, action: plan.action, message: plan.message };
 });
 ipcMain.handle('win:fullscreen', (_e, on: boolean) => { win?.setFullScreen(!!on); });
 
@@ -380,6 +405,34 @@ async function runSelfTest(): Promise<void> {
       }
       steps.push('remark-restore:ok');
     }
+    // 显示所在目录 (user 2026-12-30 19:19): right-click the
+    // playlist item again, the menu must offer 显示所在目录
+    // (enabled for a local file); clicking it must reach the
+    // main-process shell layer (mocked in CI -- no real
+    // Explorer window) with the video path, close the menu,
+    // and not interrupt playback.
+    await js(`(() => { const item = document.querySelector('.panel-item');
+      const r = item.getBoundingClientRect();
+      item.dispatchEvent(new MouseEvent('contextmenu',
+        { bubbles: true, clientX: r.right - 10, clientY: r.top + 10 })); })()`);
+    await waitFor(`(() => { const b = [...document.querySelectorAll('.ctx-menu button')]
+      .find((x) => x.textContent === '显示所在目录');
+      return !!b && !b.disabled; })()`, 10000, 'show-folder-menu');
+    await js(`[...document.querySelectorAll('.ctx-menu button')]
+      .find((b) => b.textContent === '显示所在目录')?.click()`);
+    {
+      const t0 = Date.now();
+      while (ciShowFolderCalls.length === 0) {
+        if (Date.now() - t0 > 5000)
+          throw new Error('show-folder click never reached main process');
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      if (!/\.(mp4|mkv|ts|avi)$/i.test(ciShowFolderCalls[0]))
+        throw new Error(`show-folder target=${ciShowFolderCalls[0]}`);
+      steps.push('show-folder:ok');
+    }
+    await waitFor(`!document.querySelector('.ctx-menu') &&
+      window.__tyt.state().started`, 10000, 'show-folder-close');
     // 多播放列表 (user 2026-12-30 18:51): create a list via the
     // real UI (panel switches to it, empty), switch back to the
     // first list (item returns), then right-click the item and
