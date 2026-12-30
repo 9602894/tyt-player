@@ -300,8 +300,8 @@ describe('product identity + single ijkplayer kernel', () => {
     // No length limit anywhere: no maxLength on the input.
     expect(app).not.toContain('maxLength');
     // Display: remark everywhere, tooltip original name + path.
-    expect((app.match(/displayLabel\(/g) || []).length).toBeGreaterThanOrEqual(5);
-    expect(app).toContain('remarkTooltip(p, remarks)');
+    expect((app.match(/labelFor\(|itemLabel\(/g) || []).length).toBeGreaterThanOrEqual(5);
+    expect(app).toContain('itemTooltip(item)');
     // Persistence: remarks in the data store, patch merge keeps
     // the library when lists are cleared/pruned.
     expect(store).toContain('remarks: sanitizeRemarks(raw.remarks)');
@@ -314,7 +314,7 @@ describe('product identity + single ijkplayer kernel', () => {
     // Init race (CI 2026-12-30): argv open-paths queued until
     // the store loads, so getStore cannot wipe the playlist
     // entry the remark test right-clicks.
-    expect(app).toContain('pendingOpen.current.push(paths as string[])');
+    expect(app).toContain('pendingOpen.current.push(result as ExpandResult)');
     expect(app).toContain('storeLoaded.current = true');
     // Self-test failure carries renderer console + DOM snapshot.
     expect(main).toContain('result.console = consoleLines');
@@ -349,7 +349,7 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(app).toContain('＋新建');
     expect(app).toContain('删除列表');
     expect(app).toContain('添加到列表');
-    expect(app).toContain('listContains(playlists, l.id, ctxMenu.path)');
+    expect(app).toContain('listContainsItem(playlists, l.id, ctxMenu.item)');
     expect(app).not.toContain('maxLength');
     // Migration + persistence in the data store.
     expect(store).toContain('migratePlaylists(raw.playlists, raw.playlist)');
@@ -397,7 +397,7 @@ describe('product identity + single ijkplayer kernel', () => {
     const main = read('src/main/index.ts');
     // Search box in the top bar, Apple capsule + clear button.
     expect(app).toContain('className="search-wrap"');
-    expect(app).toContain('搜索视频（备注 / 文件名 / 路径）');
+    expect(app).toContain('搜索视频 / 频道（备注 / 名称 / 分组）');
     expect(app).toContain('search-clear');
     expect(css).toContain('.search-box');
     expect(css).toContain('border-radius: 980px');
@@ -456,5 +456,34 @@ describe('product identity + single ijkplayer kernel', () => {
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');
     expect(read('src/renderer/App.tsx')).toContain('不是官方 ijkplayer');
+  });
+
+  it('直播订阅源 m3u/txt 导入建列表 (user 19:45)', () => {
+    const app = read('src/renderer/App.tsx');
+    const main = read('src/main/index.ts');
+    const css = read('src/renderer/styles.css');
+    // Main process recognises subscriptions on every entry
+    // path (open/add/drag/folder scan/argv share expandPaths)
+    // and fetches subscription URLs via the system-proxy session.
+    expect(main).toContain('importSubscriptionFile');
+    expect(main).toContain("'直播订阅源 (m3u/txt)'");
+    expect(main).toContain('app:importSubscriptionUrl');
+    expect(main).toContain('session.defaultSession.fetch');
+    expect(main).toContain('classifyM3u8(text)');
+    // Renderer imports into a same-name-updated list, switches
+    // to it, feedback toast, grouped rendering, channel click.
+    expect(app).toContain('upsertSubscriptionList(lists, sub)');
+    expect(app).toContain('subscriptionFeedback(sub, r.updated)');
+    expect(app).toContain('className="panel-group"');
+    expect(app).toContain('if (isChannelItem(item)) playIndex(i)');
+    expect(app).toContain('itemLabel(item)');
+    expect(css).toContain('.panel-group');
+    // CI app-host imports a real m3u sample and clicks a channel.
+    expect(main).toContain("'live-import'");
+    expect(main).toContain("'live-groups'");
+    expect(main).toContain("'live-channel-play'");
+    const ps1 = read('scripts/ci-selftest.ps1');
+    expect(ps1).toContain('TYT_CI_SUBSCRIPTION');
+    expect(ps1).toContain('ci-live.m3u');
   });
 });

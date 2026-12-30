@@ -123,6 +123,23 @@ if ($pkgExe -and $samplesOk) {
     $shotDir = Join-Path $env:TEMP 'ci-shots'
     Remove-Item $shotDir -Recurse -Force -ErrorAction SilentlyContinue
     $psi2.EnvironmentVariables['TYT_SCREENSHOT_DIR'] = $shotDir
+    # 直播订阅源 sample (user 2026-12-30 19:45): an .m3u with
+    # groups whose channel addresses are the local CI samples
+    # (playable stand-ins for live URLs). Importing it must
+    # create a list named ci-live (file base name), show group
+    # headers + channel names (not addresses), and clicking a
+    # channel name must play its address.
+    $liveM3u = Join-Path $env:TEMP 'ci-live.m3u'
+    $mkvFwd = $mkv -replace '\\', '/'
+    $mp4Fwd = $mp4 -replace '\\', '/'
+    @"
+#EXTM3U
+#EXTINF:-1 group-title="央视",CI频道一
+$mkvFwd
+#EXTINF:-1 group-title="卫视",CI频道二
+$mp4Fwd
+"@ | Set-Content -Path $liveM3u -Encoding UTF8
+    $psi2.EnvironmentVariables['TYT_CI_SUBSCRIPTION'] = $liveM3u
     $ap = [System.Diagnostics.Process]::Start($psi2)
     if (-not $ap.WaitForExit(120000)) { try { $ap.Kill() } catch {}; Write-Host '[ci-selftest] app-host timeout' }
     $exitCode = $ap.ExitCode

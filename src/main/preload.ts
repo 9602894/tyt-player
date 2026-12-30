@@ -9,6 +9,7 @@ const api = {
   openFolder: () => ipcRenderer.invoke('dialog:openFolder'),
   openSubtitle: () => ipcRenderer.invoke('dialog:openSubtitle'),
   expandPaths: (paths: string[]) => ipcRenderer.invoke('fs:expand', paths),
+  importSubscriptionUrl: (url: string) => ipcRenderer.invoke('app:importSubscriptionUrl', url),
   pruneDead: (payload: { playlist: string[]; history: unknown[] }) => ipcRenderer.invoke('fs:pruneDead', payload),
   statFile: (path: string) => ipcRenderer.invoke('fs:stat', path),
   findSubtitle: (mediaPath: string) => ipcRenderer.invoke('fs:findSubtitle', mediaPath),
@@ -34,8 +35,8 @@ const api = {
     ipcRenderer.on('player:state', h);
     return () => ipcRenderer.removeListener('player:state', h);
   },
-  onOpenPaths: (cb: (paths: string[]) => void) => {
-    const h = (_e: unknown, p: string[]) => cb(p);
+  onOpenPaths: (cb: (result: unknown) => void) => {
+    const h = (_e: unknown, p: unknown) => cb(p);
     ipcRenderer.on('app:openPaths', h);
     return () => ipcRenderer.removeListener('app:openPaths', h);
   },

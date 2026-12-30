@@ -3,11 +3,11 @@ import { dirname, join } from 'node:path';
 import { userDataDir } from './util/paths';
 import type { HistoryItem } from '../shared/history';
 import { sanitizeRemarks, type Remarks } from '../shared/remarks';
-import { migratePlaylists, resolveActiveId, sanitizePlaylists, type NamedPlaylist } from '../shared/playlists';
+import { migratePlaylists, resolveActiveId, sanitizePlaylists, type NamedPlaylist, type PlaylistItem } from '../shared/playlists';
 import { sanitizePlayMode, type PlayMode } from '../shared/playMode';
 
 export interface Prefs { volume: number; muted: boolean; speed: number; aspect: number; subtitleOn: boolean; playlistOpen: boolean; playMode: PlayMode }
-export interface StoreData { history: HistoryItem[]; playlist: string[]; prefs: Prefs; remarks: Remarks;
+export interface StoreData { history: HistoryItem[]; playlist: PlaylistItem[]; prefs: Prefs; remarks: Remarks;
   playlists: NamedPlaylist[]; activePlaylistId: string }
 const DEFAULTS: StoreData = {
   history: [], playlist: [], remarks: {},

@@ -14,6 +14,9 @@ import { subtitleCandidates } from '../shared/srt';
 import { pruneDeadHistory, pruneDeadPaths } from '../shared/prune';
 import { shotFileName } from '../shared/screenshot';
 import { showFolderPlan } from '../shared/showFolder';
+import { classifyM3u8, decodeSubscriptionText, isSubscriptionUrl,
+  looksLikeTxtSubscription, parseSubscription, subscriptionNameForSource,
+  type ExpandResult, type SubscriptionImport } from '../shared/subscription';
 import type { HistoryItem } from '../shared/history';
 
 declare const BUILD_SHA: string;
@@ -31,7 +34,7 @@ const controller = new PlayerController();
 // LoadLibrary does not block the UI or first paint.
 controller.preload();
 let win: BrowserWindow | null = null;
-let pendingOpen: string[] = [];
+let pendingOpen: ExpandResult | null = null;
 
 function argvMedia(argv: string[]): string[] {
   // Explicitly passed files are attempted whatever their extension
@@ -41,33 +44,91 @@ function argvMedia(argv: string[]): string[] {
     && a !== app.getAppPath() && !isSubtitlePath(a)
     && (isNetworkUrl(a) || existsSync(a)));
 }
-function expandPaths(paths: string[]): string[] {
-  const out: string[] = [];
+// 直播订阅源 (user 2026-12-30 19:45): adding an .m3u / live
+// .txt file (open, add, drag, folder scan, argv) imports it
+// as a NEW playlist named after the file, groups kept,
+// channel names shown instead of addresses. A local .m3u8
+// that is a channel list imports the same way; a single HLS
+// stream .m3u8 plays directly. Other playlist formats
+// (.pls/.asx/...) keep expanding to their entries. Parsing
+// happens here (bytes -> GBK/UTF-8 decode -> channels) so a
+// several-thousand-channel source never blocks the renderer
+// beyond receiving the parsed list; files over the cap are
+// refused with a message instead of being read whole.
+const SUBSCRIPTION_MAX_BYTES = 32 * 1024 * 1024;
+function importSubscriptionFile(p: string, direct: boolean,
+  out: ExpandResult): boolean {
+  // Returns true when the file was handled as a subscription
+  // (imported or refused with an error), false to fall through
+  // to plain-media handling.
+  const ext = extOf(p);
+  try {
+    const st = statSync(p);
+    if (st.size > SUBSCRIPTION_MAX_BYTES) {
+      if (direct) out.errors.push(
+        `订阅源文件太大（${Math.round(st.size / 1048576)}MB），无法导入：${p}`);
+      return true;
+    }
+    const text = decodeSubscriptionText(readFileSync(p));
+    if (ext === 'm3u8' && classifyM3u8(text) === 'stream') return false;
+    if (ext === 'txt' && !direct && !looksLikeTxtSubscription(text))
+      return true; // folder scan: random .txt is not a list
+    const resolveEntry = (e: string) =>
+      isNetworkUrl(e) || isAbsolute(e) ? e : resolve(dirname(p), e);
+    const parsed = parseSubscription(text, ext, resolveEntry);
+    if (!parsed.channels.length) {
+      if (direct) out.errors.push(ext === 'txt'
+        ? `这个 txt 里没有找到直播频道（需要「分组,#genre#」或「频道名,地址」格式）：${p}`
+        : `这个 ${ext} 里没有找到可播放的频道：${p}`);
+      return true;
+    }
+    out.subscriptions.push({
+      name: subscriptionNameForSource(p), items: parsed.channels,
+      groups: parsed.groups, skipped: parsed.skipped, source: p,
+    });
+    controller.logLine(
+      `订阅源导入 ${p} -> 列表「${subscriptionNameForSource(p)}」`
+      + ` ${parsed.groups} 分组 ${parsed.channels.length} 频道 跳过 ${parsed.skipped} 行`);
+    return true;
+  } catch (e) {
+    if (direct) out.errors.push(
+      `订阅源读取失败：${e instanceof Error ? e.message : String(e)}`);
+    return true;
+  }
+}
+function expandPaths(paths: string[]): ExpandResult {
+  const out: ExpandResult = { paths: [], subscriptions: [], errors: [] };
   const walk = (p: string, depth: number, direct: boolean) => {
     if (depth > 6) return;
-    if (isNetworkUrl(p)) { out.push(p); return; }
+    if (isNetworkUrl(p)) { out.paths.push(p); return; }
     try {
       const st = statSync(p);
       if (st.isDirectory()) {
-        // Folder scan: listed media only, no junk, no playlists
-        // (their entries duplicate the same files).
+        // Folder scan: listed media + subscription files
+        // (.m3u / live .txt / channel-list .m3u8 import as
+        // lists); other playlists skipped (entries duplicate).
         for (const name of readdirSync(p)) walk(join(p, name), depth + 1, false);
+      } else if (['m3u', 'txt', 'm3u8'].includes(extOf(p))
+          && importSubscriptionFile(p, direct, out)) {
+        // handled as subscription (or single-stream m3u8 fell
+        // through to media below via the false return)
       } else if (direct && isPlaylistPath(p)) {
-        // .m3u/.pls/.asx/.ram/.strm/...: expand to entries,
+        // .pls/.asx/.ram/.strm/...: expand to entries,
         // resolved relative to the playlist file.
-        const entries = parsePlaylistEntries(readFileSync(p, 'utf8'), extOf(p));
+        const entries = parsePlaylistEntries(
+          decodeSubscriptionText(readFileSync(p)), extOf(p));
         for (const e of entries) {
           walk(isNetworkUrl(e) || isAbsolute(e) ? e : resolve(dirname(p), e), depth + 1, true);
         }
       } else if (direct ? shouldAttemptPath(p) : isScannableMediaPath(p)) {
-        out.push(p);
+        out.paths.push(p);
       }
-    } catch { if (direct && shouldAttemptPath(p)) out.push(p); }
+    } catch { if (direct && shouldAttemptPath(p)) out.paths.push(p); }
   };
   for (const p of paths) walk(p, 0, true);
-  return sortPlaylist(out);
+  out.paths = sortPlaylist(out.paths);
+  return out;
 }
-
 function createWindow(): void {
   win = new BrowserWindow({
     width: 1180, height: 720, minWidth: 760, minHeight: 480,
@@ -82,7 +143,7 @@ function createWindow(): void {
     // DLL worker has been running since process start, so by now
     // it is usually done and ensure() is just require+init.
     if (win) void controller.prewarm(win, { x: 0, y: 0, w: 640, h: 360 }).catch(() => undefined);
-    if (pendingOpen.length) { win?.webContents.send('app:openPaths', expandPaths(pendingOpen)); pendingOpen = []; }
+    if (pendingOpen) { win?.webContents.send('app:openPaths', pendingOpen); pendingOpen = null; }
     void runSelfTest();
   });
   win.on('enter-full-screen', () => win?.webContents.send('win:fullscreenChanged', true));
@@ -101,7 +162,8 @@ else {
       if (media.length) win.webContents.send('app:openPaths', expandPaths(media)); }
   });
   app.on('open-file', (e, path) => { e.preventDefault();
-    if (win) win.webContents.send('app:openPaths', expandPaths([path])); else pendingOpen.push(path); });
+    if (win) win.webContents.send('app:openPaths', expandPaths([path]));
+    else pendingOpen = expandPaths([path]); });
   void app.whenReady().then(() => {
     // Chromium net (relay upstream) follows the system proxy.
     void session.defaultSession.setProxy({ mode: 'system' });
@@ -123,6 +185,7 @@ ipcMain.handle('app:about', () => ({ name: 'tyt万能播放器', sha: SHA.slice(
 ipcMain.handle('app:proxy', () => proxyView());
 ipcMain.handle('app:openLogDir', () => { void shell.openPath(logsDir()); });
 const mediaFilter = [
+  { name: '直播订阅源 (m3u/txt)', extensions: ['m3u', 'txt', 'm3u8'] },
   { name: `全部视频/音频文件 (${MEDIA_EXTS.length} 种格式)`, extensions: MEDIA_EXTS },
   { name: `视频文件 (${VIDEO_EXTS.length} 种)`, extensions: VIDEO_EXTS },
   { name: `音频文件 (${AUDIO_EXTS.length} 种)`, extensions: AUDIO_EXTS },
@@ -143,13 +206,13 @@ async function runFileDialog<T>(fallback: T, fn: () => Promise<T>): Promise<T> {
   try { return await controller.withModal(fn); }
   finally { dialogOpen = false; }
 }
-ipcMain.handle('dialog:openFiles', () => runFileDialog<string[]>([], async () => {
+ipcMain.handle('dialog:openFiles', () => runFileDialog<ExpandResult>({ paths: [], subscriptions: [], errors: [] }, async () => {
   const r = await dialog.showOpenDialog(win!, { properties: ['openFile', 'multiSelections'], filters: mediaFilter });
-  return r.canceled ? [] : expandPaths(r.filePaths);
+  return r.canceled ? { paths: [], subscriptions: [], errors: [] } : expandPaths(r.filePaths);
 }));
-ipcMain.handle('dialog:openFolder', () => runFileDialog<string[]>([], async () => {
+ipcMain.handle('dialog:openFolder', () => runFileDialog<ExpandResult>({ paths: [], subscriptions: [], errors: [] }, async () => {
   const r = await dialog.showOpenDialog(win!, { properties: ['openDirectory'] });
-  return r.canceled ? [] : expandPaths(r.filePaths);
+  return r.canceled ? { paths: [], subscriptions: [], errors: [] } : expandPaths(r.filePaths);
 }));
 ipcMain.handle('dialog:openSubtitle', () => runFileDialog('', async () => {
   const r = await dialog.showOpenDialog(win!, { properties: ['openFile'],
@@ -163,6 +226,49 @@ ipcMain.handle('dialog:openSubtitle', () => runFileDialog('', async () => {
 // stage (outside the picture rect) and needs no hiding.
 ipcMain.handle('player:modal', (_e, open: boolean) => controller.setRendererModal(!!open));
 ipcMain.handle('fs:expand', (_e, paths: string[]) => expandPaths(Array.isArray(paths) ? paths : []));
+// 打开网址添加 m3u/txt 订阅链接: fetch through the default
+// session so the system proxy applies (same 口径 as network
+// playback), decode UTF-8/GBK, parse to channels. List name:
+// URL file name, else host name. A .m3u8 link is a live
+// stream address and never comes here (isSubscriptionUrl).
+ipcMain.handle('app:importSubscriptionUrl', async (_e, url: string) => {
+  const target = String(url || '').trim();
+  if (!isSubscriptionUrl(target))
+    return { ok: false, error: '这不是 m3u/txt 订阅链接' };
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 20000);
+    let buf: Buffer;
+    try {
+      const resp = await session.defaultSession.fetch(target, {
+        signal: ctl.signal,
+        headers: { 'User-Agent': 'Mozilla/5.0 tyt-player' },
+      });
+      if (!resp.ok) return { ok: false, error: `订阅链接打开失败（HTTP ${resp.status}）` };
+      buf = Buffer.from(await resp.arrayBuffer());
+    } finally { clearTimeout(timer); }
+    if (buf.length > SUBSCRIPTION_MAX_BYTES)
+      return { ok: false, error: '订阅内容太大，无法导入' };
+    const text = decodeSubscriptionText(buf);
+    const resolveEntry = (e: string) => {
+      try { return new URL(e, target).href; } catch { return e; }
+    };
+    const parsed = parseSubscription(text, extOf(target), resolveEntry);
+    if (!parsed.channels.length)
+      return { ok: false, error: '这个链接里没有找到直播频道' };
+    const subscription: SubscriptionImport = {
+      name: subscriptionNameForSource(target), items: parsed.channels,
+      groups: parsed.groups, skipped: parsed.skipped, source: target,
+    };
+    controller.logLine(
+      `订阅链接导入 ${target} -> 列表「${subscription.name}」`
+      + ` ${parsed.groups} 分组 ${parsed.channels.length} 频道 跳过 ${parsed.skipped} 行`);
+    return { ok: true, subscription };
+  } catch (e) {
+    return { ok: false,
+      error: `订阅链接导入失败：${e instanceof Error ? e.message : String(e)}` };
+  }
+});
 // 「保活」: remove playlist/history entries whose local file was
 // deleted or moved. Existence is checked here in the main
 // process with async stat in batches (a directory counts as
@@ -590,6 +696,37 @@ async function runSelfTest(): Promise<void> {
     await js(`[...document.querySelectorAll('.info-sheet button')]
       .find((b) => b.textContent === '关闭')?.click()`);
     await waitFor(`!document.querySelector('.info-sheet')`, 10000, 'media-info-close');
+    // 直播订阅源 (user 2026-12-30 19:45): import the CI .m3u
+    // through the real open-paths route; a new list named
+    // after the file (ci-live) must appear and become active,
+    // group headers + channel names show (addresses do not),
+    // import feedback toasts, and clicking a channel name
+    // plays its address (local CI sample as the live URL).
+    if (process.env.TYT_CI_SUBSCRIPTION) {
+      win.webContents.send('app:openPaths',
+        expandPaths([process.env.TYT_CI_SUBSCRIPTION]));
+      await waitFor(`(() => { const lists = window.__tyt.playlists();
+        const live = lists.find((l) => l.name === 'ci-live');
+        return live && window.__tyt.activeListId() === live.id &&
+          live.items.length === 2; })()`, 10000, 'live-import');
+      await waitFor(`(() => { const groups =
+          [...document.querySelectorAll('.panel-group')]
+            .map((g) => g.textContent);
+        const names = [...document.querySelectorAll('.panel-item .pname')]
+          .map((n) => n.textContent);
+        return groups.includes('央视') && groups.includes('卫视') &&
+          names.includes('CI频道一') &&
+          !names.some((n) => n.includes('ci-sample') || n.includes('.mkv')); })()`,
+        10000, 'live-groups');
+      await waitFor(`document.querySelector('.toast')?.textContent
+        .includes('ci-live')`, 10000, 'live-feedback');
+      await js(`[...document.querySelectorAll('.panel-item')]
+        .find((el) => el.querySelector('.pname')?.textContent === 'CI频道一')
+        ?.click()`);
+      await waitFor(`window.__tyt.state().started &&
+        window.__tyt.state().current.includes('ci-sample.mkv')`,
+        20000, 'live-channel-play');
+    }
     // Screenshot with controls forced visible: pause (controls stay
     // shown while paused) + mousemove poke. capturePage cannot see
     // the native owned-popup picture (that area is black), so the

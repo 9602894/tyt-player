@@ -287,6 +287,14 @@ input[type="text"]:focus, .modal input:focus {
 .panel-item .idx { width: 22px; text-align: center; color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
 .panel-item.current .idx { color: var(--accent-hover); }
 .pname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; color: var(--text); }
+.panel-group {
+  padding: 12px 10px 4px; font-size: 12px; font-weight: 600;
+  color: var(--text-2); letter-spacing: .02em;
+}
+.panel-more {
+  display: block; width: calc(100% - 16px); margin: 8px;
+  padding: 7px 4px; font-size: 12px; border-radius: 980px;
+}
 .panel-empty { color: var(--text-3); font-size: 13px; text-align: center; padding: 24px 10px; }
 .prune-msg { color: var(--accent-hover); font-size: 12px; padding: 0 12px 8px; }
 .recent .prune-msg { padding: 0 0 6px; }

@@ -4,12 +4,15 @@
 // bar, playlist panel, bottom controls. Style only -- no Apple
 // trademark/logo/assets are used.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AUDIO_EXTS, MEDIA_EXTS, VIDEO_EXTS, displayName, isAudioPath, isHttpUrl, isNetworkUrl, prevIndex, sortPlaylist } from '../shared/media';
+import { AUDIO_EXTS, MEDIA_EXTS, VIDEO_EXTS, displayName, isAudioPath, isHttpUrl, isNetworkUrl, prevIndex } from '../shared/media';
 import { progressRatio, removeHistory, resumePosition, upsertHistory, type HistoryItem } from '../shared/history';
 import { pruneFeedback } from '../shared/prune';
-import { displayLabel, remarkOf, remarkTooltip, setRemark, type Remarks } from '../shared/remarks';
-import { addToList, createList, deleteList, listContains, migratePlaylists, moveItem, renameList,
-  resolveActiveId, setListItems, type NamedPlaylist } from '../shared/playlists';
+import { remarkOf, remarkTooltip, setRemark, type Remarks } from '../shared/remarks';
+import { addToList, createList, deleteList, isChannelItem, itemChannelName, itemGroup,
+  itemPath, listContainsItem, migratePlaylists, moveItem, renameList,
+  resolveActiveId, setListItems, type NamedPlaylist, type PlaylistItem } from '../shared/playlists';
+import { isSubscriptionUrl, subscriptionFeedback, upsertSubscriptionList,
+  type ExpandResult, type SubscriptionImport } from '../shared/subscription';
 import { searchMedia, type SearchHit } from '../shared/search';
 import { PLAY_MODE_LABEL, cyclePlayMode, manualNext, nextOnEnded,
   sanitizePlayMode, type PlayMode } from '../shared/playMode';
@@ -99,6 +102,10 @@ export default function App() {
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [prefs, setPrefs] = useState<Prefs>({ volume: 0.8, muted: false, speed: 1, aspect: 0, subtitleOn: true, playlistOpen: true, playMode: 'order' });
   const [current, setCurrent] = useState<string>('');
+  // Channel name when playing from a subscription list: shown
+  // instead of the address everywhere (title/history/search).
+  const [currentName, setCurrentName] = useState('');
+  const currentNameRef = useRef('');
   const [st, setSt] = useState<PState>(EMPTY_STATE);
   const [displayPos, setDisplayPos] = useState(0);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -118,7 +125,7 @@ export default function App() {
   // 备注: per-path display names shown only in this program
   // (original file never renamed); no remark -> original name.
   const [remarks, setRemarks] = useState<Remarks>({});
-  const [ctxMenu, setCtxMenu] = useState<null | { path: string; x: number; y: number }>(null);
+  const [ctxMenu, setCtxMenu] = useState<null | { path: string; item: PlaylistItem; x: number; y: number }>(null);
   const [remarkEdit, setRemarkEdit] = useState<null | { path: string }>(null);
   // 截图 feedback toast (path + open-folder). It lives between
   // stage and controls, NOT over the stage: the native picture
@@ -141,6 +148,10 @@ export default function App() {
   const searchHits = useMemo(
     () => searchMedia(searchDebounced, playlists, history, remarks),
     [searchDebounced, playlists, history, remarks]);
+  // Render cap for huge subscription lists （几千频道）: render
+  // in pages so importing/switching never janks; 显示更多 grows it.
+  const [visibleCount, setVisibleCount] = useState(300);
+  useEffect(() => { setVisibleCount(300); }, [activeListId, panelTab]);
   // 拖拽排序 state for the active playlist panel.
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
@@ -184,7 +195,7 @@ export default function App() {
     void window.tyt.saveStore({ playlists: lists, activePlaylistId: nextActive });
   }, []);
   // Items of the ACTIVE list only; other lists untouched.
-  const savePlaylist = useCallback((list: string[]) => {
+  const savePlaylist = useCallback((list: PlaylistItem[]) => {
     savePlaylists(setListItems(stateRef.current.playlists,
       stateRef.current.activeListId, list));
   }, [savePlaylists]);
@@ -197,7 +208,9 @@ export default function App() {
 
   const recordHistory = useCallback((path: string, position: number, duration: number) => {
     if (!path || path === prunedPlaying.current) return;
-    const item: HistoryItem = { path, name: displayName(path), position, duration, updatedAt: Date.now() };
+    const name = path === stateRef.current.current && currentNameRef.current
+      ? currentNameRef.current : displayName(path);
+    const item: HistoryItem = { path, name, position, duration, updatedAt: Date.now() };
     saveHistory(upsertHistory(stateRef.current.history, item));
   }, [saveHistory]);
 
@@ -213,12 +226,14 @@ export default function App() {
     }
   }, []);
 
-  const play = useCallback(async (path: string, opts?: { resume?: boolean; list?: string[] }) => {
+  const play = useCallback(async (path: string, opts?: { resume?: boolean; name?: string }) => {
     const { history: hist, prefs: pf } = stateRef.current;
     if (stateRef.current.current && stateRef.current.current !== path) {
       recordHistory(stateRef.current.current, stateRef.current.st.position, stateRef.current.st.duration);
     }
     if (path !== prunedPlaying.current) prunedPlaying.current = '';
+    currentNameRef.current = opts?.name || '';
+    setCurrentName(opts?.name || '');
     setCurrent(path); setSt({ ...EMPTY_STATE, url: path }); setDisplayPos(0);
     basePos.current = { pos: 0, at: Date.now() };
     const resume = opts?.resume === false ? 0 : resumePosition(hist.find((h) => h.path === path));
@@ -236,18 +251,77 @@ export default function App() {
     const list = stateRef.current.playlist;
     if (idx >= 0 && idx < list.length) {
       playingListId.current = stateRef.current.activeListId;
-      void play(list[idx]);
+      void play(itemPath(list[idx]), { name: itemChannelName(list[idx]) });
     }
   }, [play]);
-  const currentIndex = useMemo(() => playlist.indexOf(current), [playlist, current]);
+  const currentIndex = useMemo(
+    () => playlist.findIndex((x) => itemPath(x) === current), [playlist, current]);
+
+  const showToast = useCallback((text: string, ok = true, path = '') => {
+    setToast({ text, path, ok });
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 8000);
+  }, []);
+
+  // 直播订阅源导入 (user 2026-12-30 19:45): subscriptions in
+  // an expand result become/update a list named after the
+  // source file (groups + channel names kept, addresses only
+  // on hover); the panel switches to the imported list and
+  // nothing auto-plays -- the user clicks a channel name.
+  // Plain media paths append to the active list (existing
+  // order, channels included, is never re-sorted) and the
+  // first one plays when playMedia is set. Subscription URLs
+  // among the paths are fetched+parsed by the main process.
+  const importSubscriptions = useCallback((subs: SubscriptionImport[]): string[] => {
+    if (!subs.length) return [];
+    let lists = stateRef.current.playlists;
+    let activeId = stateRef.current.activeListId;
+    const notes: string[] = [];
+    for (const sub of subs) {
+      const r = upsertSubscriptionList(lists, sub);
+      lists = r.playlists; activeId = r.id;
+      notes.push(subscriptionFeedback(sub, r.updated));
+    }
+    savePlaylists(lists, activeId);
+    setPanelTab('list');
+    if (!stateRef.current.prefs.playlistOpen) savePrefs({ playlistOpen: true });
+    return notes;
+  }, [savePlaylists, savePrefs]);
+
+  const handleExpand = useCallback(async (result: ExpandResult, playMedia = true) => {
+    const r: ExpandResult = result && Array.isArray(result.paths)
+      ? result : { paths: [], subscriptions: [], errors: [] };
+    // Media files belong to the list that was active before a
+    // subscription import switches the panel to the new list.
+    const targetListId = stateRef.current.activeListId;
+    const notes: string[] = [];
+    const errors: string[] = [...(r.errors || [])];
+    if (r.subscriptions?.length) notes.push(...importSubscriptions(r.subscriptions));
+    const subUrls = (r.paths || []).filter((x) => isSubscriptionUrl(x));
+    const media = (r.paths || []).filter((x) => !isSubscriptionUrl(x));
+    for (const url of subUrls) {
+      const res = await window.tyt.importSubscriptionUrl(url) as
+        { ok: boolean; subscription?: SubscriptionImport; error?: string };
+      if (res.ok && res.subscription) notes.push(...importSubscriptions([res.subscription]));
+      else errors.push(res.error || '订阅链接导入失败');
+    }
+    if (notes.length || errors.length)
+      showToast([...notes, ...errors].join('；'), errors.length === 0);
+    if (!media.length) return;
+    const target = stateRef.current.playlists.find((l) => l.id === targetListId);
+    const existing = target?.items || [];
+    const fresh = media.filter((x) => !existing.some((y) => itemPath(y) === x));
+    if (fresh.length) savePlaylists(setListItems(
+      stateRef.current.playlists, targetListId, [...existing, ...fresh]));
+    if (playMedia) {
+      playingListId.current = targetListId;
+      void play(media[0]);
+    }
+  }, [importSubscriptions, play, savePlaylists, showToast]);
 
   const addAndPlay = useCallback((paths: string[]) => {
-    if (!paths.length) return;
-    const merged = sortPlaylist([...stateRef.current.playlist, ...paths]);
-    savePlaylist(merged);
-    playingListId.current = stateRef.current.activeListId;
-    void play(paths[0]);
-  }, [play, savePlaylist]);
+    void handleExpand({ paths, subscriptions: [], errors: [] }, true);
+  }, [handleExpand]);
 
   // 「保活」: ask the main process to drop playlist/history
   // entries whose file was deleted or moved (network kept).
@@ -256,12 +330,17 @@ export default function App() {
   const pruneAlive = useCallback(async () => {
     const { playlist: pl, history: hi, current: cur } = stateRef.current;
     if (!pl.length && !hi.length) { setPruneMsg(pruneFeedback(0, 0)); return; }
-    const r = await window.tyt.pruneDead({ playlist: pl, history: hi }) as {
+    const r = await window.tyt.pruneDead(
+      { playlist: pl.map(itemPath), history: hi }) as {
       playlist: string[]; history: HistoryItem[];
       removedPlaylist: number; removedHistory: number; removedPaths: string[] };
     // 保活作用于当前列表 only; other lists/备注库 untouched.
+    // Network channels are kept by the main process (never
+    // probed); channel objects survive via removedPaths filter.
+    const removed = new Set(r.removedPaths);
     savePlaylists(setListItems(stateRef.current.playlists,
-      stateRef.current.activeListId, r.playlist));
+      stateRef.current.activeListId,
+      pl.filter((x) => !removed.has(itemPath(x)))));
     setHistory(r.history);
     if (cur && r.removedPaths.includes(cur)) prunedPlaying.current = cur;
     setPruneMsg(pruneFeedback(r.removedPlaylist, r.removedHistory));
@@ -270,6 +349,7 @@ export default function App() {
   const stop = useCallback(() => {
     recordHistory(stateRef.current.current, stateRef.current.st.position, stateRef.current.st.duration);
     void window.tyt.stop(); void window.tyt.subtitle('');
+    currentNameRef.current = ''; setCurrentName('');
     setCurrent(''); setSt(EMPTY_STATE); setDisplayPos(0);
   }, [recordHistory]);
 
@@ -303,7 +383,7 @@ export default function App() {
   // and real users could lose the argv file from the list).
   // Queue open-paths until the store is in, then flush merged.
   const storeLoaded = useRef(false);
-  const pendingOpen = useRef<string[][]>([]);
+  const pendingOpen = useRef<ExpandResult[]>([]);
   useEffect(() => {
     void (async () => {
       const store = await window.tyt.getStore() as { history: HistoryItem[]; playlist: string[];
@@ -324,8 +404,8 @@ export default function App() {
           playMode: sanitizePlayMode(store.prefs.playMode) }
           : stateRef.current.prefs };
       storeLoaded.current = true;
-      const queued = pendingOpen.current.splice(0).flat();
-      if (queued.length) addAndPlay(queued);
+      for (const queued of pendingOpen.current.splice(0))
+        void handleExpand(queued, true);
     })();
     const offState = window.tyt.onState((s) => {
       const next = s as PState;
@@ -333,9 +413,9 @@ export default function App() {
       basePos.current = { pos: next.position, at: Date.now() };
       setDisplayPos(next.position);
     });
-    const offOpen = window.tyt.onOpenPaths((paths) => {
-      if (!storeLoaded.current) { pendingOpen.current.push(paths as string[]); return; }
-      addAndPlay(paths as string[]);
+    const offOpen = window.tyt.onOpenPaths((result) => {
+      if (!storeLoaded.current) { pendingOpen.current.push(result as ExpandResult); return; }
+      void handleExpand(result as ExpandResult, true);
     });
     const offFs = window.tyt.onFullscreen((on) => { setFullscreen(!!on); window.setTimeout(reportRect, 80); });
     return () => { offState(); offOpen(); offFs(); };
@@ -348,13 +428,15 @@ export default function App() {
     if (!st.ended || !current) return;
     recordHistory(current, st.duration, st.duration);
     const mode = sanitizePlayMode(stateRef.current.prefs.playMode);
-    if (mode === 'loop-one') { void play(current, { resume: false }); return; }
+    if (mode === 'loop-one') { void play(current,
+      { resume: false, name: currentNameRef.current }); return; }
     const playList = playlists.find((l) => l.id === playingListId.current)?.items || [];
-    const idx = playList.indexOf(current);
+    const idx = playList.findIndex((x) => itemPath(x) === current);
     // Played from search/history and in no list: nothing to
     // advance to -- stop instead of jumping into a stale list.
     const n = idx < 0 ? -1 : nextOnEnded(mode, idx, playList.length);
-    if (n >= 0) void play(playList[n], { resume: false });
+    if (n >= 0) void play(itemPath(playList[n]),
+      { resume: false, name: itemChannelName(playList[n]) });
     else { setCurrent(''); void window.tyt.stop(); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [st.ended]);
@@ -440,7 +522,7 @@ export default function App() {
       setToast({ text: '还没有画面，先播放视频再截图', path: '', ok: false });
       return;
     }
-    const r = await window.tyt.screenshot(displayLabel(cur, rm)) as {
+    const r = await window.tyt.screenshot(remarkOf(rm, cur) || currentNameRef.current || displayName(cur)) as {
       ok: boolean; path: string; width: number; height: number; error: string };
     setToast(r.ok
       ? { text: `截图已保存 ${r.width}x${r.height}：${r.path}`, path: r.path, ok: true }
@@ -483,13 +565,14 @@ export default function App() {
     e.preventDefault(); setDragOver(false);
     const paths = [...e.dataTransfer.files].map((f) => window.tyt.pathForFile(f)).filter(Boolean) as string[];
     if (!paths.length) return;
-    const expanded = await window.tyt.expandPaths(paths) as string[];
-    if (!expanded.length) {
+    const expanded = await window.tyt.expandPaths(paths) as ExpandResult;
+    if (!expanded.paths.length && !expanded.subscriptions.length
+        && !expanded.errors.length) {
       if (!stateRef.current.current)
-        setSt({ ...EMPTY_STATE, error: '拖入的文件里没有可播放的媒体（字幕文件请用「加载字幕」，文件夹里只收视频/音频格式）' });
+        setSt({ ...EMPTY_STATE, error: '拖入的文件里没有可播放的媒体（字幕文件请用「加载字幕」，文件夹里只收视频/音频格式和直播订阅源）' });
       return;
     }
-    addAndPlay(expanded);
+    void handleExpand(expanded, true);
   };
 
   // Renderer modals （打开网址/设置/关于） sit over the stage, so
@@ -540,10 +623,11 @@ export default function App() {
   const playSearchHit = useCallback((hit: SearchHit) => {
     // Auto-next follows the first list containing the video;
     // searching itself never switches or mutates any list.
-    const owner = stateRef.current.playlists.find((l) => l.items.includes(hit.path));
+    const owner = stateRef.current.playlists.find(
+      (l) => l.items.some((x) => itemPath(x) === hit.path));
     if (owner) playingListId.current = owner.id;
     closeSearch(true);
-    void play(hit.path);
+    void play(hit.path, { name: hit.isChannel ? hit.originalName : '' });
   }, [closeSearch, play]);
   // 显示所在目录 (user 2026-12-30 19:19): click opens the
   // video's folder in Explorer with the file selected. Only
@@ -572,9 +656,9 @@ export default function App() {
   // always sits over the panel, never under the native picture
   // popup (which only covers the stage). Right-click must not
   // start playback -- it only opens this menu.
-  const openCtxMenu = (e: React.MouseEvent, path: string) => {
+  const openCtxMenu = (e: React.MouseEvent, item: PlaylistItem) => {
     e.preventDefault(); e.stopPropagation();
-    setCtxMenu({ path,
+    setCtxMenu({ path: itemPath(item), item,
       x: Math.max(8, Math.min(e.clientX, window.innerWidth - 176)),
       y: Math.max(8, Math.min(e.clientY, window.innerHeight - 360)) });
   };
@@ -623,6 +707,19 @@ export default function App() {
   const bufferedRatio = duration > 0 ? Math.min(1, (displayPos + st.buffered) / duration) : 0;
   const playing = !!current;
   const showControls = !fullscreen && (controlsVisible || !playing || st.paused);
+  // Display name: remark wins, then channel name, then file
+  // name -- a channel address is never shown as the name.
+  const labelFor = (path: string, fallback = '') =>
+    remarkOf(remarks, path) || fallback || displayName(path);
+  const itemLabel = (item: PlaylistItem) =>
+    labelFor(itemPath(item), itemChannelName(item));
+  const itemTooltip = (item: PlaylistItem) => {
+    const path = itemPath(item);
+    if (!isChannelItem(item)) return remarkTooltip(path, remarks);
+    const remark = remarkOf(remarks, path);
+    return [remark ? `备注：${remark}` : '', `频道：${item.name}`,
+      item.group ? `分组：${item.group}` : '', path].filter(Boolean).join('\n');
+  };
 
   const onSeekPointer = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!st.seekable || !(duration > 0)) return;
@@ -649,7 +746,7 @@ export default function App() {
             <div className={`search-box${searchFocused ? ' focused' : ''}`}>
               <span className="search-icon">⌕</span>
               <input ref={searchInputRef} className="search-input" type="text"
-                placeholder="搜索视频（备注 / 文件名 / 路径）"
+                placeholder="搜索视频 / 频道（备注 / 名称 / 分组）"
                 value={searchQuery}
                 onFocus={() => { setSearchFocused(true);
                   if (searchQuery.trim()) void window.tyt.setModal(true); }}
@@ -678,22 +775,31 @@ export default function App() {
                   <div className="search-empty">没有找到「{searchDebounced.trim()}」相关的视频</div>
                 ) : (
                   <>
-                    <div className="search-head">找到 {searchHits.length} 个视频</div>
-                    {searchHits.map((hit, i) => (
-                      <div key={hit.path} role="option" aria-selected={i === searchActive}
+                    <div className="search-head">找到 {searchHits.length} 个视频/频道{searchHits.length > 100 ? '（只显示前 100 个）' : ''}</div>
+                    {searchHits.slice(0, 100).map((hit, i) => (
+                      <div key={`${hit.path}-${hit.originalName}-${i}`} role="option" aria-selected={i === searchActive}
                         className={`search-item${i === searchActive ? ' active' : ''}${hit.path === current ? ' current' : ''}`}
-                        title={remarkTooltip(hit.path, remarks)}
+                        title={hit.isChannel
+                          ? `${hit.originalName}${hit.group ? `\n分组：${hit.group}` : ''}\n${hit.path}`
+                          : remarkTooltip(hit.path, remarks)}
                         onMouseEnter={() => setSearchActive(i)}
                         onClick={() => playSearchHit(hit)}
-                        onContextMenu={(e) => openCtxMenu(e, hit.path)}>
+                        onContextMenu={(e) => openCtxMenu(e, hit.isChannel
+                          ? { path: hit.path, name: hit.originalName,
+                              ...(hit.group ? { group: hit.group } : {}) }
+                          : hit.path)}>
                         <span className="search-item-main">
                           <span className="search-item-name">{hit.label}</span>
                           <span className="search-item-sub">
-                            {hit.remark ? hit.originalName : hit.path}</span>
+                            {hit.isChannel
+                              ? (hit.remark ? hit.originalName
+                                : (hit.group || '直播频道'))
+                              : (hit.remark ? hit.originalName : hit.path)}</span>
                         </span>
                         <span className="search-badges">
                           {hit.listNames.map((n) => (
                             <span key={n} className="search-badge" title={n}>{n}</span>))}
+                          {hit.group && <span className="search-badge dim" title={hit.group}>{hit.group}</span>}
                           {hit.inHistory && <span className="search-badge dim">历史</span>}
                         </span>
                       </div>
@@ -704,8 +810,8 @@ export default function App() {
             )}
           </div>
           <div className="top-actions">
-            <button onClick={async () => addAndPlay(await window.tyt.openFiles() as string[])}>打开文件</button>
-            <button onClick={async () => addAndPlay(await window.tyt.openFolder() as string[])}>打开文件夹</button>
+            <button onClick={async () => void handleExpand(await window.tyt.openFiles() as ExpandResult, true)}>打开文件</button>
+            <button onClick={async () => void handleExpand(await window.tyt.openFolder() as ExpandResult, true)}>打开文件夹</button>
             <button onClick={() => void openUrlModal()}>打开网址</button>
             <button onClick={() => void openAbout()}>设置 / 关于</button>
           </div>
@@ -724,7 +830,7 @@ export default function App() {
                 <div className="empty-icon">▶</div>
                 <div className="empty-title">tyt万能播放器</div>
                 <p>支持全部视频/音频格式：{VIDEO_EXTS.length} 种视频 + {AUDIO_EXTS.length} 种音频扩展名（MP4 / MKV / AVI / RMVB / TS / MP3 / FLAC / APE / DSD 等），及网络视频 / m3u8 / rtsp；清单外或无扩展名的文件也会尝试播放</p>
-                <button className="primary" onClick={async () => addAndPlay(await window.tyt.openFiles() as string[])}>打开文件</button>
+                <button className="primary" onClick={async () => void handleExpand(await window.tyt.openFiles() as ExpandResult, true)}>打开文件</button>
                 <p className="hint">或把视频文件 / 文件夹拖到窗口里直接播放</p>
                 {history.length > 0 && (
                   <div className="recent">
@@ -734,12 +840,12 @@ export default function App() {
                         onClick={() => void pruneAlive()}>保活</button></span></div>
                     {pruneMsg && <div className="prune-msg">{pruneMsg}</div>}
                     {history.slice(0, 6).map((h) => (
-                      <div key={h.path} className="recent-item" onDoubleClick={() => void play(h.path)}
+                      <div key={h.path} className="recent-item" onDoubleClick={() => void play(h.path, { name: h.name !== displayName(h.path) ? h.name : '' })}
                         onContextMenu={(e) => openCtxMenu(e, h.path)}>
-                        <span className="recent-name" title={remarkTooltip(h.path, remarks)}>{displayLabel(h.path, remarks)}</span>
+                        <span className="recent-name" title={remarkTooltip(h.path, remarks)}>{labelFor(h.path, h.name !== displayName(h.path) ? h.name : '')}</span>
                         <span className="recent-pos">{formatTime(h.position)}{h.duration > 0 ? ` / ${formatTime(h.duration)}` : ''}</span>
                         <span className="recent-bar"><i style={{ width: `${progressRatio(h) * 100}%` }} /></span>
-                        <button className="link" onClick={() => void play(h.path)}>续播</button>
+                        <button className="link" onClick={() => void play(h.path, { name: h.name !== displayName(h.path) ? h.name : '' })}>续播</button>
                         <button className="link" onClick={() => saveHistory(removeHistory(history, h.path))}>删除</button>
                       </div>
                     ))}
@@ -750,18 +856,18 @@ export default function App() {
             {playing && !st.started && !st.error && (
               <div className="loading">
                 <div>正在打开…{loadElapsed > 0 ? ' 已等待 ' + loadElapsed + ' 秒' : ''}</div>
-                <div className="loading-name" title={remarkTooltip(current, remarks)}>{displayLabel(current, remarks)}</div>
+                <div className="loading-name" title={remarkTooltip(current, remarks)}>{labelFor(current, currentName)}</div>
                 {loadElapsed >= 8 && <div className="hint">文件较大或磁盘较慢时需要多等一会；超过 65 秒无画面会自动报错</div>}
               </div>
             )}
             {playing && (isAudioPath(current) || st.audioOnly) && st.started && (
-              <div className="audio-cover"><div className="empty-icon">♪</div><div title={remarkTooltip(current, remarks)}>{displayLabel(current, remarks)}</div></div>
+              <div className="audio-cover"><div className="empty-icon">♪</div><div title={remarkTooltip(current, remarks)}>{labelFor(current, currentName)}</div></div>
             )}
             {st.error && (
               <div className="error-box">播放失败：{st.error}
                 <div className="error-actions">
                   <button className="primary" onClick={() => void play(current, { resume: false })}>重试</button>
-                  <button onClick={async () => addAndPlay(await window.tyt.openFiles() as string[])}>打开其他文件</button>
+                  <button onClick={async () => void handleExpand(await window.tyt.openFiles() as ExpandResult, true)}>打开其他文件</button>
                 </div>
               </div>
             )}
@@ -800,7 +906,8 @@ export default function App() {
                 <button title="停止" onClick={stop} disabled={!playing}>⏹</button>
                 <span className="time">{formatTime(seekDrag ?? displayPos)} / {duration > 0 ? formatTime(duration) : (st.live ? '直播' : '--:--')}</span>
                 <span className="now-name" title={playing ? remarkTooltip(current, remarks) : ''}
-                  onContextMenu={(e) => { if (playing) openCtxMenu(e, current); }}>{playing ? displayLabel(current, remarks) : ''}</span>
+                  onContextMenu={(e) => { if (playing) openCtxMenu(e,
+                    currentName ? { path: current, name: currentName } : current); }}>{playing ? labelFor(current, currentName) : ''}</span>
                 <span className="spacer" />
                 <button title={prefs.muted ? '恢复声音' : '静音'} onClick={toggleMute}>{prefs.muted || prefs.volume === 0 ? '🔇' : '🔊'}</button>
                 <input className="volume" type="range" min={0} max={1} step={0.01}
@@ -860,12 +967,10 @@ export default function App() {
                 </div>
                 <div className="panel-actions">
                   <button onClick={async () => {
-                    const files = await window.tyt.openFiles() as string[];
-                    if (files.length) savePlaylist(sortPlaylist([...playlist, ...files]));
+                    void handleExpand(await window.tyt.openFiles() as ExpandResult, false);
                   }}>添加文件</button>
                   <button onClick={async () => {
-                    const files = await window.tyt.openFolder() as string[];
-                    if (files.length) savePlaylist(sortPlaylist([...playlist, ...files]));
+                    void handleExpand(await window.tyt.openFolder() as ExpandResult, false);
                   }}>添加文件夹</button>
                   <button onClick={() => savePlaylist([])}>清空</button>
                   <button title="删掉已删除或移动位置的失效条目"
@@ -873,28 +978,49 @@ export default function App() {
                 </div>
                 {pruneMsg && <div className="prune-msg">{pruneMsg}</div>}
                 <div className="panel-list">
-                  {playlist.map((p, i) => (
-                    <div key={`${p}-${i}`}
-                      className={`panel-item${p === current ? ' current' : ''}${dragIndex === i ? ' dragging' : ''}${dragOverIndex === i && dragIndex !== null && dragIndex !== i ? ' drag-over' : ''}`}
-                      draggable
-                      onDragStart={(e) => { setDragIndex(i);
-                        e.dataTransfer.setData('text/plain', String(i));
-                        e.dataTransfer.effectAllowed = 'move'; }}
-                      onDragOver={(e) => { e.preventDefault(); e.stopPropagation();
-                        setDragOverIndex(i); }}
-                      onDrop={(e) => { e.preventDefault(); e.stopPropagation();
-                        if (dragIndex !== null)
-                          savePlaylist(moveItem(playlist, dragIndex, i));
-                        setDragIndex(null); setDragOverIndex(null); }}
-                      onDragEnd={() => { setDragIndex(null); setDragOverIndex(null); }}
-                      onDoubleClick={() => playIndex(i)} onContextMenu={(e) => openCtxMenu(e, p)}
-                      title={`${remarkTooltip(p, remarks)}\n（拖拽可排序）`}>
-                      <span className="idx">{p === current ? '▶' : i + 1}</span>
-                      <span className="pname">{displayLabel(p, remarks)}</span>
-                      <button className="link" onClick={() => savePlaylist(playlist.filter((_, j) => j !== i))}>删除</button>
-                    </div>
-                  ))}
-                  {playlist.length === 0 && <p className="panel-empty">暂无文件，打开文件或拖入文件夹添加</p>}
+                  {playlist.slice(0, visibleCount).map((item, i) => {
+                    const path = itemPath(item);
+                    const group = itemGroup(item);
+                    const prevGroup = i > 0 ? itemGroup(playlist[i - 1]) : '';
+                    const showGroup = group !== prevGroup
+                      && playlist.some((x) => itemGroup(x));
+                    return (
+                      <div key={`${path}-${itemChannelName(item)}-${i}`}>
+                        {showGroup && (
+                          <div className="panel-group">{group || '未分组'}</div>
+                        )}
+                        <div
+                          className={`panel-item${path === current && itemChannelName(item) === currentName ? ' current' : ''}${dragIndex === i ? ' dragging' : ''}${dragOverIndex === i && dragIndex !== null && dragIndex !== i ? ' drag-over' : ''}`}
+                          draggable
+                          onDragStart={(e) => { setDragIndex(i);
+                            e.dataTransfer.setData('text/plain', String(i));
+                            e.dataTransfer.effectAllowed = 'move'; }}
+                          onDragOver={(e) => { e.preventDefault(); e.stopPropagation();
+                            setDragOverIndex(i); }}
+                          onDrop={(e) => { e.preventDefault(); e.stopPropagation();
+                            if (dragIndex !== null)
+                              savePlaylist(moveItem(playlist, dragIndex, i));
+                            setDragIndex(null); setDragOverIndex(null); }}
+                          onDragEnd={() => { setDragIndex(null); setDragOverIndex(null); }}
+                          onClick={() => { if (isChannelItem(item)) playIndex(i); }}
+                          onDoubleClick={() => { if (!isChannelItem(item)) playIndex(i); }}
+                          onContextMenu={(e) => openCtxMenu(e, item)}
+                          title={`${itemTooltip(item)}\n（${isChannelItem(item) ? '点击播放频道' : '双击播放'}，拖拽可排序）`}>
+                          <span className="idx">{path === current && itemChannelName(item) === currentName ? '▶' : i + 1}</span>
+                          <span className="pname">{itemLabel(item)}</span>
+                          <button className="link" onClick={(e) => { e.stopPropagation();
+                            savePlaylist(playlist.filter((_, j) => j !== i)); }}>删除</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {playlist.length > visibleCount && (
+                    <button className="panel-more"
+                      onClick={() => setVisibleCount((c) => c + 500)}>
+                      显示更多（已显示 {visibleCount} / {playlist.length}）
+                    </button>
+                  )}
+                  {playlist.length === 0 && <p className="panel-empty">暂无文件，打开文件或拖入文件夹添加；m3u/txt 直播订阅源会自动新建列表</p>}
                 </div>
               </>
             ) : (
@@ -905,11 +1031,11 @@ export default function App() {
                 {pruneMsg && <div className="prune-msg">{pruneMsg}</div>}
                 <div className="panel-list">
                   {history.map((h) => (
-                    <div key={h.path} className="panel-item" onDoubleClick={() => void play(h.path)}
-                      onContextMenu={(e) => openCtxMenu(e, h.path)} title={remarkTooltip(h.path, remarks)}>
-                      <span className="pname">{displayLabel(h.path, remarks)}</span>
+                    <div key={h.path} className="panel-item" onDoubleClick={() => void play(h.path, { name: h.name !== displayName(h.path) ? h.name : '' })}
+                      onContextMenu={(e) => openCtxMenu(e, h.name !== displayName(h.path) ? { path: h.path, name: h.name } : h.path)} title={remarkTooltip(h.path, remarks)}>
+                      <span className="pname">{labelFor(h.path, h.name !== displayName(h.path) ? h.name : '')}</span>
                       <span className="recent-pos">{formatTime(h.position)}</span>
-                      <button className="link" onClick={() => void play(h.path)}>续播</button>
+                      <button className="link" onClick={() => void play(h.path, { name: h.name !== displayName(h.path) ? h.name : '' })}>续播</button>
                       <button className="link" onClick={() => saveHistory(removeHistory(history, h.path))}>删除</button>
                     </div>
                   ))}
@@ -940,11 +1066,11 @@ export default function App() {
           <div className="ctx-sep" />
           <div className="ctx-head">添加到列表</div>
           {playlists.map((l) => {
-            const has = listContains(playlists, l.id, ctxMenu.path);
+            const has = listContainsItem(playlists, l.id, ctxMenu.item);
             return (
               <button key={l.id} disabled={has} title={l.name}
                 onClick={() => {
-                  savePlaylists(addToList(stateRef.current.playlists, l.id, ctxMenu.path));
+                  savePlaylists(addToList(stateRef.current.playlists, l.id, ctxMenu.item));
                   setCtxMenu(null);
                 }}>{has ? '✓ ' : ''}<span className="ctx-list-name">{l.name}</span></button>
             );
@@ -970,7 +1096,7 @@ export default function App() {
         <div className="modal-mask" onClick={() => setRemarkEdit(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3>备注</h3>
-            <p className="remark-original" title={remarkEdit.path}>原名称：{displayName(remarkEdit.path)}</p>
+            <p className="remark-original" title={remarkEdit.path}>原名称：{itemChannelName(ctxMenu?.item || remarkEdit.path) || displayName(remarkEdit.path)}</p>
             <input autoFocus placeholder="输入备注名（只在程序里显示，不改原文件；留空保存则清除备注）"
               value={remarkText} onChange={(e) => setRemarkText(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter') saveRemarkEdit();
@@ -989,12 +1115,14 @@ export default function App() {
           : (history.find((h) => h.path === infoSheet.path)?.duration || 0);
         const bitrate = infoSheet.size > 0 && dur > 0
           ? `${(infoSheet.size * 8 / dur / 1e6).toFixed(2)} Mbps` : '';
-        const inLists = playlists.filter((l) => l.items.includes(infoSheet.path))
+        const inLists = playlists.filter((l) => l.items.some((x) => itemPath(x) === infoSheet.path))
           .map((l) => l.name);
         const rows: [string, string][] = [
-          ['名称', displayLabel(infoSheet.path, remarks)],
+          ['名称', labelFor(infoSheet.path,
+            infoSheet.path === current ? currentName : '')],
           ...(remarkOf(remarks, infoSheet.path)
-            ? [['原名称', displayName(infoSheet.path)] as [string, string]] : []),
+            ? [['原名称', (infoSheet.path === current && currentName)
+              || displayName(infoSheet.path)] as [string, string]] : []),
           ['路径', infoSheet.path],
           ...(inLists.length ? [['所在列表', inLists.join('、')] as [string, string]] : []),
           ['文件大小', infoSheet.size > 0 ? formatBytes(infoSheet.size) : '网络资源 / 未知'],
@@ -1031,7 +1159,7 @@ export default function App() {
         <div className="modal-mask" onClick={() => setUrlOpen(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3>打开网址</h3>
-            <input autoFocus placeholder="http(s)://…/video.mp4、.m3u8、rtsp://… 或无扩展名的流地址" value={urlText}
+            <input autoFocus placeholder="http(s)://…/video.mp4、.m3u8、rtsp://… 或 m3u/txt 直播订阅链接" value={urlText}
               onChange={(e) => setUrlText(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && urlText.trim()) { setUrlOpen(false); addAndPlay([urlText.trim()]); } }} />
             <div className="modal-actions">
@@ -1054,7 +1182,8 @@ export default function App() {
             <p>数据目录：{about.dataDir}（卸载保留历史/播放列表）</p>
             <p>诊断日志：{about.logsDir}\player.log（播放卡顿时可直接回传）</p>
             <p>截图：播放中点「📷 截图」或按 Ctrl+S，当前画面按视频原始分辨率存为 PNG 到图片/tyt-player，文件名带片名（备注优先）和时间；外挂字幕正在显示时会一并截入。</p>
-            <p>搜索：顶栏搜索框按备注名/文件名/路径找所有列表与历史里的视频，点击直接播放。播放模式：控制栏切换顺序/列表循环/单曲循环/随机。播放列表条目可拖拽排序，右键可看媒体信息、显示所在目录（打开文件夹并选中视频）。</p>
+            <p>直播订阅源：打开/添加/拖入 m3u 或 txt 直播订阅文件（或在打开网址里粘贴 m3u/txt 订阅链接），会自动新建一个以文件原名命名的列表，保留分组，只显示频道名称，点击频道名播放；同名列表再次导入会更新内容。本地 m3u8 若是单条直播流直接播放，若是频道清单按订阅导入。</p>
+            <p>搜索：顶栏搜索框按备注名/文件名/频道名/分组找所有列表与历史里的视频和频道，点击直接播放。播放模式：控制栏切换顺序/列表循环/单曲循环/随机。播放列表条目可拖拽排序，右键可看媒体信息、显示所在目录（打开文件夹并选中视频）。</p>
             <h3 className="about-sub">快捷键一览</h3>
             <div className="shortcut-rows">
               {([
