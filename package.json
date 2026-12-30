@@ -39,6 +39,7 @@
     "productName": "tyt万能播放器",
     "directories": { "output": "release" },
     "files": ["dist/**", "resources/**", "package.json"],
+    "extraResources": [{ "from": "build/icon.ico", "to": "app-icon.ico" }],
     "asarUnpack": ["resources/**", "node_modules/koffi/**"],
     "compression": "maximum",
     "fileAssociations": [

@@ -417,6 +417,30 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(ps1).toContain('$greenResidue -le 5');
     expect(ps1).not.toContain('$green++');
   });
+  it('图标真透明 + 桌面图标升级刷新 (user 21:09)', () => {
+    const script = read('scripts/make-icon.py');
+    const nsh = read('build/installer.nsh');
+    // Source webp has no alpha and a near-black body: script
+    // must lift glass, keep transparent surround, self-verify.
+    expect(script).toContain('GLASS_FLOOR');
+    expect(script).toContain('def glassify');
+    expect(script).toContain('def verify');
+    expect(script).toContain('transparent=');
+    // icon.png is RGBA (PNG IHDR color type 6) with real alpha.
+    const png = readFileSync(new URL('../build/icon.png', import.meta.url));
+    expect(png[25]).toBe(6);
+    // Shortcuts point at shipped resources\app-icon.ico (new
+    // path, no stale Windows icon-cache hit on exe path), and
+    // existing desktop/start/taskbar-pinned shortcuts are
+    // recreated on upgrade + shell notified.
+    expect(pkg.build.extraResources).toContainEqual(
+      { from: 'build/icon.ico', to: 'app-icon.ico' });
+    expect(nsh).toContain('!macro customInstall');
+    expect(nsh).toContain('$INSTDIR\\resources\\app-icon.ico');
+    expect(nsh).toContain('User Pinned\\TaskBar');
+    expect(nsh).toContain('SHChangeNotify');
+    expect(pkg.build.nsis.createDesktopShortcut).toBe(true);
+  });
   it('列表下拉 custom popover, readable names (user 19:12)', () => {
     const app = read('src/renderer/App.tsx');
     const css = read('src/renderer/styles.css');
