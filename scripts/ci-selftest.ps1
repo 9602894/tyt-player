@@ -27,6 +27,13 @@ $mp3 = Join-Path $env:TEMP 'ci-sample.mp3'
 $avi = Join-Path $env:TEMP 'ci-sample.avi'
 $flac = Join-Path $env:TEMP 'ci-sample.flac'
 $dat = Join-Path $env:TEMP 'ci-sample.dat'
+# Bigger moov-at-tail mp4 (no +faststart: ffmpeg writes moov at the
+# end by default) -- the cold-open shape from the user log (3.4GB
+# file, openMs=8478 cold). CI disk is fast/cache-warm, so this
+# cannot prove cold-disk speed; it gates the big-buffer AVIO path
+# (avio=big1m) and an openMs ceiling that catches serial-wait /
+# small-read regressions.
+$bigmp4 = Join-Path $env:TEMP 'ci-sample-big.mp4'
 # Long Chinese+Japanese filename (user 2026-12-30 打不开 log shape):
 # extension sits past char 80; must still open and play.
 $longName = Join-Path $env:TEMP 'TEST-001 一个很长很长的中文标题用来测试长文件名打开问题继续加长直到超过八十个字符仍然没有结束 - さくらみこ.mp4'
@@ -37,8 +44,9 @@ if (Test-Path $ffExe) {
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:duration=6' -c:a libmp3lame $mp3
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=10:size=640x360:rate=30' -f lavfi -i 'sine=frequency=770:duration=10' -c:v mpeg4 -g 30 -c:a libmp3lame -shortest $avi
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=880:duration=6' -c:a flac $flac
+  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=30:size=1280x720:rate=30' -f lavfi -i 'sine=frequency=440:duration=30' -c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p -g 30 -c:a aac -shortest $bigmp4
   if (Test-Path $mp4) { Copy-Item $mp4 $dat -Force; Copy-Item $mp4 $longName -Force }
-  $samplesOk = (Test-Path $mp4) -and (Test-Path $mkv) -and (Test-Path $ts) -and (Test-Path $mp3) -and (Test-Path $avi) -and (Test-Path $flac) -and (Test-Path $dat) -and (Test-Path $longName)
+  $samplesOk = (Test-Path $mp4) -and (Test-Path $mkv) -and (Test-Path $ts) -and (Test-Path $mp3) -and (Test-Path $avi) -and (Test-Path $flac) -and (Test-Path $dat) -and (Test-Path $longName) -and (Test-Path $bigmp4)
 }
 Write-Host "[ci-selftest] samples ok=$samplesOk"
 $results['samples'] = [bool]$samplesOk
@@ -67,6 +75,7 @@ if ($pkgExe -and $nodePkg -and $samplesOk) {
     $psi.EnvironmentVariables['CI_FLAC'] = $flac
     $psi.EnvironmentVariables['CI_DAT'] = $dat
     $psi.EnvironmentVariables['CI_LONGNAME'] = $longName
+    $psi.EnvironmentVariables['CI_BIGMP4'] = $bigmp4
     $psi.EnvironmentVariables['CI_HWND'] = [string]$form.Handle
     $lp = [System.Diagnostics.Process]::Start($psi)
     $outTask = $lp.StandardOutput.ReadToEndAsync()
@@ -150,7 +159,14 @@ if ($pkgExe -and $samplesOk) {
     if (Test-Path $playerLog) {
       $logText = Get-Content $playerLog -Raw
       $logOk = ($logText -match 'perf fps=') -and ($logText -match 'firstFrameMs=')
-      Write-Host "[ci-selftest] player.log perf=$logOk bytes=$($logText.Length)"
+      # Cold-open serial-wait gate: click -> native loadCall must
+      # not serialize preload+plugin load+init (user log 4.1s on a
+      # slow machine; CI is fast, ceiling catches regressions
+      # where preload starts late again).
+      $loadCallMs = -1
+      if ($logText -match 'loadCallAt=(\d+)ms') { $loadCallMs = [int]$Matches[1] }
+      Write-Host "[ci-selftest] player.log perf=$logOk loadCallAt=${loadCallMs}ms bytes=$($logText.Length)"
+      $logOk = $logOk -and ($loadCallMs -ge 0) -and ($loadCallMs -lt 10000)
     } else { Write-Host "[ci-selftest] player.log missing at $playerLog" }
     $results['app-host'] = [bool]($exitCode -eq 0 -and -not $residual -and $shotOk -and $logOk -and ($json -match '"ok": true'))
   } catch { Write-Host "[ci-selftest] app-host error: $($_.Exception.Message)" }

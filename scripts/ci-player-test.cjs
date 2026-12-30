@@ -13,9 +13,9 @@ const path = require('node:path');
 console.log(`[ci-player] host execPath=${process.execPath} electron=${process.versions.electron || 'none'}`);
 if (/node\.exe$/i.test(process.execPath)) { console.error('[ci-player] refusing plain node.exe host'); process.exit(2); }
 const addonPath = process.env.CI_NODE;
-const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3, avi: process.env.CI_AVI, flac: process.env.CI_FLAC, dat: process.env.CI_DAT, longname: process.env.CI_LONGNAME };
-if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3 || !files.avi || !files.flac || !files.dat || !files.longname) {
-  console.error('CI_NODE/CI_MP4/CI_MKV/CI_TS/CI_MP3/CI_AVI/CI_FLAC/CI_DAT/CI_LONGNAME missing'); process.exit(2);
+const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3, avi: process.env.CI_AVI, flac: process.env.CI_FLAC, dat: process.env.CI_DAT, longname: process.env.CI_LONGNAME, bigmp4: process.env.CI_BIGMP4 };
+if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3 || !files.avi || !files.flac || !files.dat || !files.longname || !files.bigmp4) {
+  console.error('CI_NODE/CI_MP4/CI_MKV/CI_TS/CI_MP3/CI_AVI/CI_FLAC/CI_DAT/CI_LONGNAME/CI_BIGMP4 missing'); process.exit(2);
 }
 process.env.PATH = `${path.dirname(addonPath)};${process.env.PATH || ''}`;
 
@@ -159,6 +159,26 @@ async function main() {
   assert(openLine && openLine.includes('ext=mp4'), 'longname step open ext line: ' + openLine);
   perf = await waitPerf((p) => p.frames >= 20, 20000, 'longname advance');
   console.log('[ci-player] longname PASS ' + openLine + ' frames=' + perf.frames);
+
+  // --- big moov-at-tail mp4: big-buffer AVIO open speed gate ---
+  // User cold open: openMs=8478 (3.4GB, moov tail, 32KB AVIO reads
+  // + AV scan per chunk). CI disk is fast/warm so absolute cold
+  // speed is NOT proven here; this asserts the big1m AVIO path is
+  // really used for local files and open stays well under a
+  // ceiling that small-read/serial regressions would blow.
+  mark = lines.length;
+  const bigT0 = Date.now();
+  addon.load(files.bigmp4, 'ijkplayer', 0, '');
+  const bigStarted = await waitFor((l) => l.startsWith('started '), 20000, 'bigmp4 started', mark);
+  const bigOpen = lines.slice(mark).find((l) => l.startsWith('step open ext='));
+  assert(bigOpen && bigOpen.includes('avio=big1m'), 'bigmp4 must open via big-buffer AVIO: ' + bigOpen);
+  const bigOpenDone = lines.slice(mark).find((l) => l.startsWith('step open_input done'));
+  const bigOpenMs = Number(/openMs=(\d+)/.exec(bigOpenDone || '')?.[1]);
+  const bigFirstMs = Number(/firstFrameMs=(\d+)/.exec(bigStarted)?.[1]);
+  assert(bigOpenMs >= 0 && bigOpenMs < 3000, `bigmp4 openMs=${bigOpenMs} (${bigOpenDone})`);
+  assert(bigFirstMs >= 0 && bigFirstMs < 6000, `bigmp4 firstFrameMs=${bigFirstMs}`);
+  perf = await waitPerf((p) => p.frames >= 20, 20000, 'bigmp4 advance');
+  console.log(`[ci-player] bigmp4 PASS openMs=${bigOpenMs} firstFrameMs=${bigFirstMs} loadToStartedMs=${Date.now() - bigT0} frames=${perf.frames}`);
 
   // --- nonexistent file: fast error-final, never hangs in open ---
   mark = lines.length;

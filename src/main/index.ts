@@ -17,6 +17,14 @@ const RELEASE_URL = 'https://github.com/9602894/tyt-player/releases';
 
 initDataDir();
 const controller = new PlayerController();
+// Kernel DLL warm-up starts at process start, in a worker thread,
+// overlapping Electron startup + renderer load. It used to start
+// 600ms AFTER ready-to-show, so a user opening a file right away
+// (or argv double-click open) serialized preload (3.9s) + plugin
+// load (1.0s) + init (1.4s) before loadCall even fired (user log
+// 2026-12-30 13:28: click -> loadCall 4.1s). Worker-thread
+// LoadLibrary does not block the UI or first paint.
+controller.preload();
 let win: BrowserWindow | null = null;
 let pendingOpen: string[] = [];
 
@@ -64,12 +72,11 @@ function createWindow(): void {
   });
   win.once('ready-to-show', () => {
     win?.show();
-    // UI first; native DLL warm-up at idle so first play is fast
-    // and startup never blocks on the loader/AV scan.
-    setTimeout(() => {
-      controller.preload();
-      if (win) void controller.prewarm(win, { x: 0, y: 0, w: 640, h: 360 }).catch(() => undefined);
-    }, 600);
+    // Window is visible first; prewarm (plugin require + hidden
+    // native window) runs immediately after, no idle delay -- the
+    // DLL worker has been running since process start, so by now
+    // it is usually done and ensure() is just require+init.
+    if (win) void controller.prewarm(win, { x: 0, y: 0, w: 640, h: 360 }).catch(() => undefined);
     if (pendingOpen.length) { win?.webContents.send('app:openPaths', expandPaths(pendingOpen)); pendingOpen = []; }
     void runSelfTest();
   });

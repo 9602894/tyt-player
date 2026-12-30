@@ -194,6 +194,30 @@ export function localFileError(stat: { isFile: boolean; size: number } | null): 
  */
 export const OPEN_WATCHDOG_MS = 25000;
 
+/**
+ * Byte ranges to pre-read into the OS page cache while the kernel
+ * DLLs load on first play (user 2026-12-30: cold open of a 3.4GB
+ * mp4 took loadCall 4.1s of serial kernel wait THEN openMs=8478;
+ * the same file warm opened in 276ms). The demuxer touches the
+ * head first (ftyp/probe/first packets), then -- for the common
+ * non-faststart mp4 -- seeks to the tail for moov, then back to
+ * the start. Warming head+tail during the otherwise disk-idle
+ * kernel-load window overlaps the two serial waits. Capped so a
+ * huge file never turns warming into a full download; moov for a
+ * 2h file is a few MB of sample tables, well inside the tail cap.
+ */
+export interface WarmRange { offset: number; length: number }
+export const WARM_HEAD_BYTES = 4 * 1024 * 1024;
+export const WARM_TAIL_BYTES = 32 * 1024 * 1024;
+export function warmRanges(size: number): WarmRange[] {
+  if (!(size > 0)) return [];
+  if (size <= WARM_HEAD_BYTES + WARM_TAIL_BYTES) return [{ offset: 0, length: size }];
+  return [
+    { offset: 0, length: WARM_HEAD_BYTES },
+    { offset: size - WARM_TAIL_BYTES, length: WARM_TAIL_BYTES },
+  ];
+}
+
 export function displayName(p: string): string {
   const s = String(p || '').trim();
   if (isNetworkUrl(s)) {

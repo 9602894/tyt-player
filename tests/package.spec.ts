@@ -100,6 +100,36 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(app).toContain('正在打开');
     expect(app).toContain('loadElapsed');
   });
+  it('cold-open speed: early preload, parallel file warm, big-buffer AVIO (user 打开太久/新文件20秒)', () => {
+    const main = read('src/main/index.ts');
+    const ctl = read('src/main/player/PlayerController.ts');
+    const native = read('native/ijkplayer/ijkplayer_live.cpp');
+    // DLL warm-up starts at process start (before createWindow),
+    // not 600ms after ready-to-show; prewarm has no idle delay.
+    expect(main.indexOf('controller.preload();')).toBeGreaterThan(-1);
+    expect(main.indexOf('controller.preload();')).toBeLessThan(main.indexOf('function createWindow'));
+    expect(main).not.toContain('}, 600);');
+    // First play warms head+tail into page cache parallel with
+    // kernel load; cancelled before native load owns the disk.
+    expect(ctl).toContain('warmLocalFile(target, st.size)');
+    expect(ctl).toContain('if (!this.addon && st) this.warmLocalFile');
+    expect(ctl).toContain('this.cancelWarm(); // native open owns the disk');
+    expect(ctl).toContain('文件预读进缓存');
+    // Every local file (not just first) opens through 1MB-buffer
+    // custom AVIO + sequential-scan hint; lifecycle via closeIc
+    // on all paths, deadline still enforced in the read callback.
+    expect(native).toContain('FILE_FLAG_SEQUENTIAL_SCAN');
+    expect(native).toContain('avio_alloc_context(buf,kAvioBuf,0,&st,localAvioRead,nullptr,localAvioSeek)');
+    expect(native).toContain('const int kAvioBuf=1024*1024;');
+    expect(native).toContain('ic->flags|=AVFMT_FLAG_CUSTOM_IO;');
+    expect(native).toContain('avio_context_free(&lavioPb)');
+    expect(native).toContain('lavioPb?"big1m":"default"');
+    expect(native).toContain('AVSEEK_SIZE');
+    // No per-file kernel reload: hw device + presenter are cached
+    // process-wide, ensure() inits once per hwnd.
+    expect(native).toContain('static AVBufferRef* g_hwdev=nullptr; // D3D11VA device, process-wide');
+    expect(ctl).toContain('if (this.initedHwnd === hwnd)');
+  });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');
     expect(read('src/renderer/App.tsx')).toContain('不是官方 ijkplayer');

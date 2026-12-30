@@ -7,13 +7,14 @@
 // those sources; direct network video passes the system proxy
 // to libav. No separate process, picture embedded in the window.
 import { appendFile, appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { open as openFile } from 'node:fs/promises';
 import { createServer, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { isAbsolute, join } from 'node:path';
 import { net, type BrowserWindow } from 'electron';
 import { logsDir, resourcesDir, hwndOf } from '../util/paths';
 import { proxyFor } from '../net/proxy';
 import { OPEN_WATCHDOG_MS, describePathForLog, extOf, isHttpUrl, isHlsUrl, isMediaPath, isNetworkUrl, isPlaylistPath, isTsUrl,
-  localFileError, parsePlaylistEntries, sniffStreamKind } from '../../shared/media';
+  localFileError, parsePlaylistEntries, sniffStreamKind, warmRanges } from '../../shared/media';
 import { parseHlsWindow, hlsSeekSeq, hlsSeqBaseSec, hlsStartSeq, slideWindowAnchor, nativeEpochBase, tsRangeTotal, NO_SEEK, type LiveSeekState, type HlsWindow, type HlsWindowAnchor } from './liveSeek';
 import { PartScheduler, hlsDeliveryAction, hlsPrefetchAhead } from './relaySchedule';
 export interface PlayerRect { x: number; y: number; w: number; h: number }
@@ -86,6 +87,7 @@ export class PlayerController {
   private errorMsg = '';
   private audioOnly = false;
   private openWatchdog: NodeJS.Timeout | null = null;
+  private warmToken: { cancelled: boolean } | null = null;
   private preloadState: 'idle'|'running'|'done' = 'idle';
   private preloadPromise: Promise<void> | null = null;
   private preloadResolve: (() => void) | null = null;
@@ -97,6 +99,50 @@ export class PlayerController {
     const t0 = Date.now();
     await Promise.race([this.preloadPromise, new Promise((r) => setTimeout(r, 6000))]); // cap 6s: log 08:25 preload scan 18.7s first run; waiting it all out is the slow kernel load itself, require contends per-DLL instead
     if (Date.now() - t0 > 100) this.L(`等待内核预热 ${Date.now() - t0}ms（中继已并行预拉）`);
+  }
+  // First-play file cache warming, parallel with kernel load.
+  // User log 2026-12-30 13:28: click -> loadCall waited 4.1s
+  // (preload+plugin load+init serial), THEN cold open_input of a
+  // 3.4GB moov-at-tail mp4 took another 8.5s; warm-cache reopen
+  // was 276ms. During the kernel-load window the disk is idle, so
+  // pre-read head (probe/first packets) + tail (moov) into the OS
+  // page cache then; the native open afterwards hits cache.
+  // Only when the kernel is not ready yet: once the addon is
+  // loaded, native opens immediately and warming would just
+  // contend for the same disk. Cancelled right before addon.load
+  // so warming never fights the native open for HDD seeks; pages
+  // already read stay cached.
+  private warmLocalFile(target: string, size: number): void {
+    this.cancelWarm();
+    const ranges = warmRanges(size);
+    if (!ranges.length) return;
+    const token = { cancelled: false };
+    this.warmToken = token;
+    const t0 = Date.now();
+    void (async () => {
+      let bytes = 0;
+      let fh: Awaited<ReturnType<typeof openFile>> | null = null;
+      try {
+        fh = await openFile(target, 'r');
+        const buf = Buffer.alloc(1024 * 1024);
+        for (const r of ranges) {
+          let done = 0;
+          while (done < r.length && !token.cancelled) {
+            const want = Math.min(buf.length, r.length - done);
+            const { bytesRead } = await fh.read(buf, 0, want, r.offset + done);
+            if (bytesRead <= 0) break;
+            done += bytesRead; bytes += bytesRead;
+          }
+          if (token.cancelled) break;
+        }
+      } catch { /* warming is best-effort; native open reports real errors */ }
+      finally { try { await fh?.close(); } catch { /* ignore */ } }
+      if (bytes > 0) this.L(`文件预读进缓存 bytes=${bytes} 用时${Date.now() - t0}ms${token.cancelled ? '（load 前取消）' : ''}（与内核加载并行）`);
+      if (this.warmToken === token) this.warmToken = null;
+    })();
+  }
+  private cancelWarm(): void {
+    if (this.warmToken) { this.warmToken.cancelled = true; this.warmToken = null; }
   }
   // TS relay state (see startRelay): local HTTP server + Chromium-net
   // upstream racing. relaySeq invalidates stale upstream callbacks.
@@ -425,6 +471,9 @@ export class PlayerController {
         this.emit();
         return { session: this.session };
       }
+      // Kernel not loaded yet = first play: warm head+tail into
+      // page cache while preload/ensure runs (see warmLocalFile).
+      if (!this.addon && st) this.warmLocalFile(target, st.size);
     }
     let playTarget = target;
     let relayPromise: Promise<string> | null = null;
@@ -504,6 +553,7 @@ export class PlayerController {
     this.profile = 'ijkplayer' + (relayKind === 'hls' ? '-hls' : '');
     const proxy = isHttpUrl(target) && !relayPromise ? proxyFor(target) : '';
     this.L(`内核=ijkplayer profile=${this.profile} seek=${seekSec} proxy=${proxy ? 'system' : 'direct'}`);
+    this.cancelWarm(); // native open owns the disk from here
     addon.load(playTarget, this.profile, relayPromise ? 0 : seekSec, proxy); // native thread; returns immediately
     this.armOpenWatchdog(target);
     this.emit();
@@ -1076,6 +1126,7 @@ export class PlayerController {
   }
   park(): void {
     this.clearOpenWatchdog();
+    this.cancelWarm();
     // Stop threads synchronously (mute+interrupt+join+WASAPI reset in
     // native), keep addon/window for reuse. No sound can remain.
     this.stopRelay();
@@ -1109,6 +1160,7 @@ export class PlayerController {
   }
   stop(): void {
     this.clearOpenWatchdog();
+    this.cancelWarm();
     // Close live: synchronously stop native threads + hide window.
     this.stopRelay();
     try { this.addon?.mute(true); this.addon?.stop(); } catch { /* ignore */ }
@@ -1117,6 +1169,7 @@ export class PlayerController {
   }
   dispose(): void {
     this.clearOpenWatchdog();
+    this.cancelWarm();
     // App quit: native dispose joins all threads, releases WASAPI,
     // destroys child window. Kernel is in-process, so nothing can
     // survive the app still playing sound.

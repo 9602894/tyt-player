@@ -4,6 +4,7 @@ import {
   OPEN_WATCHDOG_MS, describePathForLog, displayName, extOf, localFileError, isAudioPath, isHlsUrl, isMediaPath, isNetworkUrl, isPlaylistPath,
   isScannableMediaPath, isSubtitlePath, isTsUrl, isVideoPath, naturalCompare, nextIndex,
   parsePlaylistEntries, prevIndex, shouldAttemptPath, sniffStreamKind, sortPlaylist,
+  warmRanges, WARM_HEAD_BYTES, WARM_TAIL_BYTES,
 } from '../src/shared/media';
 
 describe('media kinds', () => {
@@ -153,5 +154,24 @@ describe('open guard: long CJK filename / pre-flight / watchdog (user log 2026-1
   it('watchdog window is finite and after the native 20s open deadline', () => {
     expect(OPEN_WATCHDOG_MS).toBeGreaterThan(20000);
     expect(OPEN_WATCHDOG_MS).toBeLessThanOrEqual(30000);
+  });
+});
+
+describe('cold-open speed: cache warm ranges (user log 2026-12-30 打开太久)', () => {
+  it('big moov-at-tail file warms head + tail only, capped', () => {
+    const size = 3400 * 1024 * 1024; // user file shape: 3.4GB mp4
+    const r = warmRanges(size);
+    expect(r).toEqual([
+      { offset: 0, length: WARM_HEAD_BYTES },
+      { offset: size - WARM_TAIL_BYTES, length: WARM_TAIL_BYTES },
+    ]);
+    // Never a full-file read: total warmed is a small cap.
+    expect(r.reduce((a, x) => a + x.length, 0)).toBeLessThanOrEqual(36 * 1024 * 1024);
+  });
+  it('small file warms whole, empty/invalid warms nothing', () => {
+    expect(warmRanges(5 * 1024 * 1024)).toEqual([{ offset: 0, length: 5 * 1024 * 1024 }]);
+    expect(warmRanges(0)).toEqual([]);
+    expect(warmRanges(-1)).toEqual([]);
+    expect(warmRanges(Number.NaN)).toEqual([]);
   });
 });

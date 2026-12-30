@@ -24,6 +24,7 @@
 #include <dxgi1_2.h>
 #include <audioclient.h>
 #include <cstdio>
+#include <cerrno>
 #include <cctype>
 #include <cstring>
 #include <string>
@@ -611,6 +612,69 @@ struct OpenInterruptCtx{
   std::atomic<long long> deadlineUs{0};
   std::atomic<bool> timedOut{false};
 };
+// Custom AVIO for local files: 1MB buffer + FILE_FLAG_SEQUENTIAL_SCAN.
+// libav's file protocol uses a 32KB AVIO buffer, so parsing a
+// moov-at-tail 3.4GB mp4 cold (probe head, seek tail, walk sample
+// tables, seek back) is hundreds of small ReadFile calls, each one
+// a cold-disk/AV-scan round trip -- user log 2026-12-30 13:28:
+// openMs=8478 cold vs 276 warm. A 1MB buffer cuts read syscalls
+// ~32x and SEQUENTIAL_SCAN lets the cache manager read ahead in
+// large chunks. Share mode allows reading a file still being
+// downloaded. Lifecycle: AVFMT_FLAG_CUSTOM_IO means libav never
+// closes pb; closeIc() in the run loop frees pb+handle on EVERY
+// exit path (open failure included -- ic is freed by libav there
+// and set null, pb stays ours). Network/relay paths untouched.
+struct LocalAvioState{
+  HANDLE h=nullptr;
+  OpenInterruptCtx* ictx=nullptr;
+};
+static int localAvioRead(void* opaque,uint8_t* buf,int bufSize){
+  auto* st=(LocalAvioState*)opaque;
+  if(st->ictx){
+    if(st->ictx->gen!=g_gen.load()||g_quit.load())return AVERROR_EXIT;
+    long long dl=st->ictx->deadlineUs.load();
+    if(dl>0&&av_gettime()>dl){st->ictx->timedOut=true;return AVERROR_EXIT;}
+  }
+  DWORD got=0;
+  if(!ReadFile(st->h,buf,(DWORD)bufSize,&got,nullptr)){
+    return GetLastError()==ERROR_HANDLE_EOF?AVERROR_EOF:AVERROR(EIO);
+  }
+  return got==0?AVERROR_EOF:(int)got;
+}
+static int64_t localAvioSeek(void* opaque,int64_t offset,int whence){
+  auto* st=(LocalAvioState*)opaque;
+  if(whence==AVSEEK_SIZE){
+    LARGE_INTEGER sz;
+    return GetFileSizeEx(st->h,&sz)?(int64_t)sz.QuadPart:-1;
+  }
+  DWORD method=FILE_BEGIN;
+  int w=whence&~AVSEEK_FORCE;
+  if(w==SEEK_CUR)method=FILE_CURRENT;
+  else if(w==SEEK_END)method=FILE_END;
+  else if(w!=SEEK_SET)return -1;
+  LARGE_INTEGER dist; dist.QuadPart=offset;
+  LARGE_INTEGER pos;
+  if(!SetFilePointerEx(st->h,dist,&pos,method))return -1;
+  return (int64_t)pos.QuadPart;
+}
+static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOContext** outPb){
+  *outPb=nullptr;
+  int wlen=MultiByteToWideChar(CP_UTF8,0,pathUtf8.c_str(),-1,nullptr,0);
+  if(wlen<=0)return false;
+  std::wstring wpath((size_t)wlen,L'\0');
+  if(!MultiByteToWideChar(CP_UTF8,0,pathUtf8.c_str(),-1,wpath.data(),wlen))return false;
+  HANDLE h=CreateFileW(wpath.c_str(),GENERIC_READ,
+    FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+    FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+  if(h==INVALID_HANDLE_VALUE)return false;
+  const int kAvioBuf=1024*1024;
+  unsigned char* buf=(unsigned char*)av_malloc(kAvioBuf);
+  if(!buf){CloseHandle(h);return false;}
+  AVIOContext* pb=avio_alloc_context(buf,kAvioBuf,0,&st,localAvioRead,nullptr,localAvioSeek);
+  if(!pb){av_free(buf);CloseHandle(h);return false;}
+  pb->seekable=AVIO_SEEKABLE_NORMAL;
+  st.h=h; *outPb=pb; return true;
+}
 static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
   nlog("ijkPlayerRun begin");
   bool isLocal=url.find("://")==std::string::npos||url.rfind("file:",0)==0;
@@ -628,6 +692,22 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       if(dl>0&&av_gettime()>dl){c->timedOut=true;return 1;}
       return 0;};
     ic->interrupt_callback.opaque=&ictx;
+    // Local plain path: big-buffer custom AVIO (see LocalAvioState).
+    // file:// and network keep libav's own protocol. If CreateFile
+    // fails, fall back to the file protocol so the real error
+    // surfaces through the normal open path.
+    LocalAvioState lavio; lavio.ictx=&ictx;
+    AVIOContext* lavioPb=nullptr;
+    bool isRelayUrl=url.find("127.0.0.1")!=std::string::npos&&url.find("/ts/")!=std::string::npos;
+    if(isLocal&&url.find("://")==std::string::npos&&openLocalAvio(url,lavio,&lavioPb)){
+      ic->pb=lavioPb;
+      ic->flags|=AVFMT_FLAG_CUSTOM_IO;
+    }
+    auto closeIc=[&]{
+      if(ic)avformat_close_input(&ic);
+      if(lavioPb)avio_context_free(&lavioPb);
+      if(lavio.h){CloseHandle(lavio.h);lavio.h=nullptr;}
+    };
     AVDictionary* opt=nullptr;
     // Browser-shaped request: the TS source throttled a plain Lavf
     // UA to 26-52KB/s while browsers pull 250KB/s+. Fast switch
@@ -648,7 +728,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     // content, so misnamed/extension-less media still plays and a
     // ".ts" substring in a path/query cannot force the wrong
     // demuxer (all-formats support, 2026-12-30).
-    bool isRelay=url.find("127.0.0.1")!=std::string::npos&&url.find("/ts/")!=std::string::npos;
+    bool isRelay=isRelayUrl;
     if(isLocal){
       // Local file: direct libav open, no relay, no proxy, no
       // reconnect churn. Probe enough for mkv/mp4 track tables;
@@ -688,8 +768,8 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       if(dot!=std::string::npos&&(slash==std::string::npos||dot>slash)&&url.size()-dot<=10)
         ext=url.substr(dot+1);
       for(char&ch:ext)if(!isalnum((unsigned char)ch)&&ch!='+'&&ch!='-')ch='_';
-      char b[192];snprintf(b,sizeof b,"step open ext=%s pathBytes=%zu local=%d relay=%d attempt=%d",
-        ext.c_str(),url.size(),isLocal?1:0,isRelay?1:0,retries);out(b); }
+      char b[224];snprintf(b,sizeof b,"step open ext=%s pathBytes=%zu local=%d relay=%d attempt=%d avio=%s",
+        ext.c_str(),url.size(),isLocal?1:0,isRelay?1:0,retries,lavioPb?"big1m":"default");out(b); }
     auto openT0=av_gettime();
     // Open+find deadline: generous for a slow disk / moov-at-tail
     // big file, finite so the UI always gets an answer. Local and
@@ -712,9 +792,9 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
         // the wait (3x20s) before the user sees any error.
         char b[256];snprintf(b,sizeof b,"error open timeout after %lldms (%d %s)",
           (long long)((av_gettime()-openT0)/1000),openErr,eb);out(b);
-        fatalTimeout=true; break; }
+        fatalTimeout=true; closeIc(); break; }
       char b[256];snprintf(b,sizeof b,"error open failed (%d %s), retry",openErr,eb);out(b);
-      Sleep(100);retries++;continue;}
+      closeIc(); Sleep(100);retries++;continue;}
     int vi=av_find_best_stream(ic,AVMEDIA_TYPE_VIDEO,-1,-1,nullptr,0);
     int ai=av_find_best_stream(ic,AVMEDIA_TYPE_AUDIO,-1,vi,nullptr,0);
     // Skip find_stream_info ONLY for live paths (relay / non-seekable
@@ -767,7 +847,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
         (long long)((av_gettime()-findT0)/1000),findErr,ictx.timedOut.load()?1:0);out(b);}
       if(findErr<0){
         bool to=ictx.timedOut.load();
-        avformat_close_input(&ic);
+        closeIc();
         if(to&&gen==g_gen.load()&&!g_quit.load()){fatalTimeout=true;break;}
         Sleep(100);retries++;continue;}
       vi=av_find_best_stream(ic,AVMEDIA_TYPE_VIDEO,-1,-1,nullptr,0);
@@ -776,10 +856,10 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     // Stream info is in: the open deadline must never interrupt
     // normal playback reads (demux loop uses the same ic).
     ictx.deadlineUs=0;
-    if(vi<0&&ai<0){avformat_close_input(&ic);out("error no audio/video stream");Sleep(300);retries++;continue;}
+    if(vi<0&&ai<0){closeIc();out("error no audio/video stream");Sleep(300);retries++;continue;}
     // No audio after a real find_stream_info = genuinely silent
     // file (accept); only escalate probe when info was skipped.
-    if(vi>=0&&ai<0&&!didFindInfo&&!bigProbe){avformat_close_input(&ic);out("error no audio stream in probe, reopen bigProbe");bigProbe=true;Sleep(100);retries++;continue;}
+    if(vi>=0&&ai<0&&!didFindInfo&&!bigProbe){closeIc();out("error no audio stream in probe, reopen bigProbe");bigProbe=true;Sleep(100);retries++;continue;}
     if(vi>=0&&(ic->streams[vi]->disposition&AV_DISPOSITION_ATTACHED_PIC)){
       out("attached cover picture ignored, audio-only"); vi=-1; }
     if(vi<0)out("audio-only source (no video stream)");
@@ -789,7 +869,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     vc=avcodec_alloc_context3(nullptr);
     if(!vc||!ic->streams[vi]->codecpar||avcodec_parameters_to_context(vc,ic->streams[vi]->codecpar)<0){
       out("error video codec ctx"); if(vc)avcodec_free_context(&vc);
-      avformat_close_input(&ic);Sleep(300);retries++;continue;}
+      closeIc();Sleep(300);retries++;continue;}
     vc->thread_count=1; vc->skip_loop_filter=AVDISCARD_ALL;
     static std::mutex hwMtx; AVBufferRef* hwdev=nullptr;
     {std::lock_guard<std::mutex>hl(hwMtx);
@@ -797,13 +877,13 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
      hwdev=g_hwdev;}
     if(hwdev){ vc->hw_device_ctx=av_buffer_ref(hwdev); vc->get_format=getFmt; hw=true; }
     const AVCodec* vcodec=avcodec_find_decoder(vc->codec_id);
-    if(!vcodec){out("error no video decoder");avcodec_free_context(&vc);avformat_close_input(&ic);Sleep(300);retries++;continue;}
+    if(!vcodec){out("error no video decoder");avcodec_free_context(&vc);closeIc();Sleep(300);retries++;continue;}
     if(avcodec_open2(vc,vcodec,nullptr)<0){ // retry software
       avcodec_free_context(&vc); vc=avcodec_alloc_context3(nullptr);
       if(vc){avcodec_parameters_to_context(vc,ic->streams[vi]->codecpar); vc->thread_count=4;}
       hw=false;
       if(!vc||avcodec_open2(vc,vcodec,nullptr)<0){
-        if(vc)avcodec_free_context(&vc); avformat_close_input(&ic);Sleep(300);retries++;continue;} }
+        if(vc)avcodec_free_context(&vc); closeIc();Sleep(300);retries++;continue;} }
     } // vi>=0
     AVCodecContext* ac=nullptr;
     if(ai>=0){ac=avcodec_alloc_context3(nullptr);
@@ -1155,7 +1235,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     perfStop=true; if(pth.joinable())pth.join();
     pictq.clear();
     if(vc)avcodec_free_context(&vc); if(ac)avcodec_free_context(&ac);
-    avformat_close_input(&ic);
+    closeIc();
     if(gen==g_gen.load()&&!g_quit.load()){
       if(finite){ // VOD/file EOF: ended, never replay from start
         ended=true; g_posSec=durSec;
