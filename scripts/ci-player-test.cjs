@@ -13,8 +13,8 @@ const path = require('node:path');
 console.log(`[ci-player] host execPath=${process.execPath} electron=${process.versions.electron || 'none'}`);
 if (/node\.exe$/i.test(process.execPath)) { console.error('[ci-player] refusing plain node.exe host'); process.exit(2); }
 const addonPath = process.env.CI_NODE;
-const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3, avi: process.env.CI_AVI, flac: process.env.CI_FLAC, dat: process.env.CI_DAT, longname: process.env.CI_LONGNAME, bigmp4: process.env.CI_BIGMP4 };
-if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3 || !files.avi || !files.flac || !files.dat || !files.longname || !files.bigmp4) {
+const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3, avi: process.env.CI_AVI, flac: process.env.CI_FLAC, dat: process.env.CI_DAT, longname: process.env.CI_LONGNAME, bigmp4: process.env.CI_BIGMP4, fragmp4: process.env.CI_FRAGMP4 };
+if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3 || !files.avi || !files.flac || !files.dat || !files.longname || !files.bigmp4 || !files.fragmp4) {
   console.error('CI_NODE/CI_MP4/CI_MKV/CI_TS/CI_MP3/CI_AVI/CI_FLAC/CI_DAT/CI_LONGNAME/CI_BIGMP4 missing'); process.exit(2);
 }
 process.env.PATH = `${path.dirname(addonPath)};${process.env.PATH || ''}`;
@@ -201,7 +201,13 @@ async function main() {
   const prefetchMs = Number(/prefetchMs=(\d+)/.exec(bigOpenDone || '')?.[1]);
   const prefetchBytes = Number(/prefetchBytes=(\d+)/.exec(bigOpenDone || '')?.[1]);
   const realSeek = Number(/realSeek=(\d+)/.exec(bigOpenDone || '')?.[1]);
-  assert(moovOff >= 0 && moovSize > 0, `bigmp4 moov not located: ${bigOpenDone}`);
+  assert(moovOff >= 0 && moovSize > 4096, `bigmp4 moov not located: ${bigOpenDone}`);
+  // moov-at-tail sample: moov must end at EOF (a head box
+  // misread as moov would fail this) and boxes log must show it.
+  assert(moovOff + moovSize >= bigSize - 4096,
+    `bigmp4 moov not at tail moovOff=${moovOff} moovSize=${moovSize} fileSize=${bigSize}`);
+  assert(bigOpen && bigOpen.includes('boxes=') && bigOpen.includes('moov@'),
+    'bigmp4 boxes log missing: ' + bigOpen);
   assert(prefetchBytes > 0 && prefetchBytes < bigSize,
     `bigmp4 prefetchBytes=${prefetchBytes} fileSize=${bigSize} (must be bounded, not whole file)`);
   assert(prefetchMs >= 0 && realSeek > 0,
@@ -214,6 +220,34 @@ async function main() {
   perf = await waitPerf((p) => p.pos >= 25, 20000, 'bigmp4 seek land');
   await waitFor((l) => l.startsWith('ended '), 20000, 'bigmp4 ended', mark);
   console.log(`[ci-player] bigmp4 seek+ended PASS pos=${perf.pos}`);
+
+  // --- fragmented mp4: mfra index stops moof scan at open ---
+  // User file B: moovOff=24 moovSize=1114 (empty_moov) but
+  // seekCount=3724 openMs=24670 cold -- demuxer scanned every
+  // moof. With mfra + use_mfra_for=pts seeks collapse to a
+  // handful; duration must come from tfra (~60s), NOT the
+  // first fragment (~1s) libav reports in that mode.
+  mark = lines.length;
+  addon.load(files.fragmp4, 'ijkplayer', 0, '');
+  await waitFor((l) => l.startsWith('started '), 20000, 'fragmp4 started', mark);
+  const fragOpen = lines.slice(mark).find((l) => l.startsWith('step open ext='));
+  assert(fragOpen && fragOpen.includes('frag=1') && fragOpen.includes('mfra=1'),
+    'fragmp4 not detected fragmented+mfra: ' + fragOpen);
+  assert(fragOpen.includes('moof@'), 'fragmp4 boxes missing moof: ' + fragOpen);
+  const fragDone = lines.slice(mark).find((l) => l.startsWith('step open_input done'));
+  const fragSeeks = Number(/seekCount=(\d+)/.exec(fragDone || '')?.[1]);
+  assert(fragSeeks >= 0 && fragSeeks < 40,
+    `fragmp4 seekCount=${fragSeeks} (moof scan not stopped) ${fragDone}`);
+  const fragSeekinfo = lines.slice(mark).find((l) => l.startsWith('seekinfo '));
+  const fragDur = Number(/duration=([\d.]+)/.exec(fragSeekinfo || '')?.[1]);
+  assert(fragDur > 55 && fragDur < 65,
+    `fragmp4 duration=${fragDur} (tfra override failed) ${fragSeekinfo}`);
+  perf = await waitPerf((p) => p.frames >= 20, 20000, 'fragmp4 advance');
+  console.log(`[ci-player] fragmp4 PASS seekCount=${fragSeeks} duration=${fragDur} frames=${perf.frames}`);
+  assert(addon.seek(57) === true, 'fragmp4 seek(57) rejected');
+  perf = await waitPerf((p) => p.pos >= 55, 20000, 'fragmp4 seek land');
+  await waitFor((l) => l.startsWith('ended '), 20000, 'fragmp4 ended', mark);
+  console.log(`[ci-player] fragmp4 seek+ended PASS pos=${perf.pos}`);
 
   // --- nonexistent file: fast error-final, never hangs in open ---
   mark = lines.length;

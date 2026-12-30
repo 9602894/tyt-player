@@ -680,6 +680,21 @@ struct LocalAvioState{
   long long querySeekCount=0; // AVSEEK_SIZE / tell / same pos
   bool mmap=false;
   int64_t moovOff=-1, moovSize=0;
+  // Fragmented MP4 (empty_moov at head ~1KB + thousands of
+  // moof/mdat): user logs 2026-12-30 16:47 file B moovOff=24
+  // moovSize=1114 openMs=24670 seekCount=3724 vs file A real
+  // moov at tail prefetch openMs=70 seekCount=1. The 1114-byte
+  // moov IS the real moov -- it just holds no sample tables;
+  // the demuxer scans every moof to build the fragment index.
+  // With an mfra index at EOF, use_mfra_for=pts stops the scan
+  // (local ffmpeg proof: 121 seeks -> 3 on a 120-fragment file)
+  // but libav then reports duration of the first fragment only,
+  // so fragDurSec is parsed from tfra here and overrides it.
+  bool fragmented=false;
+  bool hasMfra=false;
+  int64_t mfraOff=-1, mfraSize=0;
+  double fragDurSec=-1;
+  std::string boxList; // "ftyp@0+24,moov@24+1114,moof@..+.."
   int64_t prefetchBytes=0;    // initial head+moov prefetch
   int64_t prefetchMs=0;
   int64_t jumpPrefetchBytes=0;
@@ -778,50 +793,194 @@ static bool readLocalAt(LocalAvioState& st,int64_t off,uint8_t* buf,int n){
   SetFilePointerEx(st.h,dist,nullptr,FILE_BEGIN);
   return ok;
 }
-// Locate moov by walking top-level box headers only (ftyp /
-// free / mdat / moov: a handful of header reads, jumping over
-// mdat by its declared size). Also collects early moof ranges
-// (fMP4: moov/mvex is normally at the head, moofs scatter --
-// prefetch the first ones found within the walk cap; walking
-// thousands of segment headers cold would itself random-fault,
-// so the walk is capped and moov-at-head needs no tail walk).
-// Non-ISO-BMFF files return with moovOff=-1 (head prefetch
-// still applies). Prefetches head (4MB: probe + first packets;
-// covers faststart moov) + moov (cap 192MB) + moofs (cap
-// 64MB total), synchronously, before open_input: the demuxer
-// then jump-reads sample tables from cache. Total prefetch is
-// bounded and logged, never the whole file.
+// --- ISO-BMFF box walk for prefetch + fragmented detection ---
+// Box header parse handles size=1 (64-bit largesize), size=0
+// (to parent end / EOF), and any type (free/skip/uuid/wide/
+// mdat/moov/moof/mfra...): walk jumps by declared size, so
+// only header pages fault. The walk does NOT stop at moov:
+// a small moov at the head followed by moof means fragmented
+// MP4 (empty_moov, no sample tables in moov) -- user file B
+// moovOff=24 moovSize=1114 seekCount=3724 openMs=24670, vs
+// file A real tail moov 10MB prefetch openMs=70 seekCount=1.
+// Walking thousands of moof headers cold would fault exactly
+// like the demuxer scan, so once fragmented is detected the
+// walk stops and the mfra index at EOF (mfro trailer) is
+// located instead: use_mfra_for=pts then stops libav scanning
+// every moof (local ffmpeg proof on a 120-fragment file:
+// 121 seeks -> 3; duration then reads as first fragment only,
+// so fragDurSec is parsed from tfra below and overrides it).
+static uint32_t be32at(const uint8_t* p){
+  return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];
+}
+static uint64_t be64at(const uint8_t* p){
+  return ((uint64_t)be32at(p)<<32)|be32at(p+4);
+}
+static bool readBoxHdr(LocalAvioState& st,int64_t off,int64_t limit,
+                       int64_t& boxSize,char type[5],int& hdrLen){
+  if(off<0||off+8>limit||off+8>st.size)return false;
+  uint8_t hdr[16];
+  if(!readLocalAt(st,off,hdr,16))return false;
+  uint32_t sz32=be32at(hdr);
+  memcpy(type,hdr+4,4); type[4]=0;
+  hdrLen=8;
+  if(sz32==1){ hdrLen=16; boxSize=(int64_t)be64at(hdr+8); }
+  else if(sz32==0){ boxSize=limit-off; }
+  else boxSize=sz32;
+  return boxSize>=hdrLen&&boxSize>0;
+}
+// Track timescales from moov>trak>(tkhd track_id, mdia>mdhd
+// timescale); fragmented moov is ~1KB, cap the parse anyway.
+static void collectTimescales(LocalAvioState& st,int64_t off,int64_t end,
+                              int depth,int curTrack,
+                              std::vector<std::pair<int,int64_t>>& out){
+  if(depth>4)return;
+  for(int iter=0;iter<128&&off+8<=end;iter++){
+    int64_t boxSize=0; char type[5]; int hdrLen=8;
+    if(!readBoxHdr(st,off,end,boxSize,type,hdrLen))return;
+    int64_t boxEnd=std::min(end,off+boxSize);
+    uint8_t body[32];
+    int bodyLen=(int)std::min<int64_t>(32,boxEnd-off-hdrLen);
+    bool haveBody=bodyLen>=4&&readLocalAt(st,off+hdrLen,body,bodyLen);
+    if(haveBody&&!strcmp(type,"tkhd")){
+      int ver=body[0];
+      int idOff=4+(ver==1?16:8);
+      if(bodyLen>=idOff+4)curTrack=(int)be32at(body+idOff);
+    }else if(haveBody&&!strcmp(type,"mdhd")&&curTrack>=0){
+      int ver=body[0];
+      int tsOff=4+(ver==1?16:8);
+      if(bodyLen>=tsOff+4){
+        int64_t ts=be32at(body+tsOff);
+        if(ts>0)out.push_back({curTrack,ts});
+      }
+    }
+    if(!strcmp(type,"moov")||!strcmp(type,"trak")||!strcmp(type,"mdia"))
+      collectTimescales(st,off+hdrLen,boxEnd,depth+1,curTrack,out);
+    if(off+boxSize<=off)return;
+    off+=boxSize;
+  }
+}
+// Duration from mfra/tfra: last entry time + one fragment
+// interval (last-prev), per track, max wins. libav with
+// use_mfra_for reports only the first fragment's duration,
+// which would break the progress bar/seek range.
+static void parseMfraDuration(LocalAvioState& st){
+  if(!st.hasMfra||st.mfraSize<=16||st.mfraSize>16*1024*1024)return;
+  if(st.moovOff<0||st.moovSize<=0||st.moovSize>8*1024*1024)return;
+  std::vector<std::pair<int,int64_t>> scales;
+  collectTimescales(st,st.moovOff,st.moovOff+st.moovSize,0,-1,scales);
+  if(scales.empty())return;
+  std::vector<uint8_t> buf((size_t)st.mfraSize);
+  for(int64_t done=0;done<st.mfraSize;){
+    int want=(int)std::min<int64_t>(1024*1024,st.mfraSize-done);
+    if(!readLocalAt(st,st.mfraOff+done,buf.data()+done,want))return;
+    done+=want;
+  }
+  int64_t off=8; // skip mfra header
+  for(int iter=0;iter<64&&off+8<=st.mfraSize;iter++){
+    int64_t boxSize=0; int hdrLen=8;
+    uint32_t sz32=be32at(buf.data()+off);
+    char type[5]; memcpy(type,buf.data()+off+4,4); type[4]=0;
+    if(sz32==1){ hdrLen=16; boxSize=(int64_t)be64at(buf.data()+off+8); }
+    else if(sz32==0){ boxSize=st.mfraSize-off; }
+    else boxSize=sz32;
+    if(boxSize<hdrLen||off+boxSize>st.mfraSize+8)break;
+    if(!strcmp(type,"tfra")&&boxSize>=hdrLen+16){
+      const uint8_t* b=buf.data()+off+hdrLen;
+      int ver=b[0];
+      int trackId=(int)be32at(b+4);
+      uint32_t fields=be32at(b+8);
+      int trafLen=((fields>>4)&3)+1;
+      int trunLen=((fields>>2)&3)+1;
+      int sampleLen=(fields&3)+1;
+      uint32_t count=be32at(b+12);
+      int timeLen=ver==1?8:4;
+      int entryLen=timeLen*2+trafLen+trunLen+sampleLen;
+      int64_t entriesOff=off+hdrLen+16;
+      if(count>0&&entriesOff+(int64_t)count*entryLen<=off+boxSize){
+        auto entryTime=[&](uint32_t i)->uint64_t{
+          const uint8_t* e=buf.data()+entriesOff+(int64_t)i*entryLen;
+          return ver==1?be64at(e):be32at(e);
+        };
+        uint64_t last=entryTime(count-1);
+        uint64_t prev=count>=2?entryTime(count-2):last;
+        for(auto& sc:scales){
+          if(sc.first!=trackId||sc.second<=0)continue;
+          double dur=(double)last/(double)sc.second;
+          if(count>=2&&last>prev)dur+=(double)(last-prev)/(double)sc.second;
+          if(dur>st.fragDurSec)st.fragDurSec=dur;
+        }
+      }
+    }
+    if(off+boxSize<=off)break;
+    off+=boxSize;
+  }
+}
+// Locate moov (+ fragmented/mfra) by top-level box walk, then
+// sequentially prefetch head (4MB: probe + first packets;
+// covers faststart moov) + tail moov (cap 192MB) + mfra +
+// early moofs (cap 64MB), synchronously, before open_input.
+// Total prefetch is bounded and logged, never the whole file.
+// Non-ISO-BMFF files return with moovOff=-1 (head only).
 static void prefetchLocalOpen(LocalAvioState& st){
   if(st.size<=1024*1024)return;
   auto t0=av_gettime();
   std::vector<std::pair<int64_t,int64_t>> moofs;
   int64_t off=0;
+  bool sawMoof=false;
   for(int iter=0;iter<64&&off+8<=st.size;iter++){
-    uint8_t hdr[16];
-    if(!readLocalAt(st,off,hdr,16))break;
-    uint32_t sz32=((uint32_t)hdr[0]<<24)|((uint32_t)hdr[1]<<16)|((uint32_t)hdr[2]<<8)|hdr[3];
-    char type[5]={ (char)hdr[4],(char)hdr[5],(char)hdr[6],(char)hdr[7],0 };
-    int64_t boxSize=0; int hdrLen=8;
-    if(sz32==1){ hdrLen=16;
-      for(int i=0;i<8;i++)boxSize=(boxSize<<8)|hdr[8+i];
-    }else if(sz32==0){ boxSize=st.size-off; }
-    else boxSize=sz32;
+    int64_t boxSize=0; char type[5]; int hdrLen=8;
+    if(!readBoxHdr(st,off,st.size,boxSize,type,hdrLen))break;
     if(iter==0&&strcmp(type,"ftyp")&&strcmp(type,"styp")&&strcmp(type,"free")&&
        strcmp(type,"skip")&&strcmp(type,"mdat")&&strcmp(type,"moov")&&
-       strcmp(type,"wide")&&strcmp(type,"pnot")&&strcmp(type,"moof"))
+       strcmp(type,"wide")&&strcmp(type,"pnot")&&strcmp(type,"moof")&&
+       strcmp(type,"sidx")&&strcmp(type,"uuid"))
       break; // not ISO-BMFF: head prefetch only
-    if(boxSize<hdrLen)break;
     int64_t avail=std::min(boxSize,st.size-off);
-    if(!strcmp(type,"moov")){ st.moovOff=off; st.moovSize=avail; break; }
-    if(!strcmp(type,"moof")&&moofs.size()<32)moofs.push_back({off,avail});
+    if(iter<12){
+      char item[64];
+      snprintf(item,sizeof item,"%s%s@%lld+%lld",st.boxList.empty()?"":",",
+               type,(long long)off,(long long)avail);
+      st.boxList+=item;
+    }
+    if(!strcmp(type,"moov")&&st.moovOff<0){ st.moovOff=off; st.moovSize=avail; }
+    if(!strcmp(type,"moof")){
+      sawMoof=true;
+      if(moofs.size()<32)moofs.push_back({off,avail});
+      // Small head moov + moof = fragmented: stop walking --
+      // thousands more moof headers cold would fault exactly
+      // like the demuxer scan this prefetch exists to avoid.
+      if(st.moovOff>=0&&st.moovSize<1024*1024){ st.fragmented=true; break; }
+    }
     if(off+boxSize<=off)break;
     off+=boxSize;
+    if(off>=st.size)break;
+  }
+  if(sawMoof&&st.moovOff>=0&&st.moovSize<1024*1024)st.fragmented=true;
+  if(st.fragmented){
+    // mfra index at EOF, mfro trailer (16B) carries its size.
+    uint8_t tail[16];
+    if(st.size>=16&&readLocalAt(st,st.size-16,tail,16)&&
+       !memcmp(tail+4,"mfro",4)){
+      int64_t mfraSize=be32at(tail+12);
+      if(mfraSize>=16&&mfraSize<=256*1024*1024&&mfraSize<=st.size){
+        int64_t mfraOff=st.size-mfraSize;
+        int64_t bs=0; char type[5]; int hl=8;
+        if(readBoxHdr(st,mfraOff,st.size,bs,type,hl)&&!strcmp(type,"mfra")){
+          st.hasMfra=true; st.mfraOff=mfraOff; st.mfraSize=mfraSize;
+          parseMfraDuration(st);
+        }
+      }
+    }
   }
   const int64_t kHead=4*1024*1024;
   st.prefetchBytes+=prefetchLocalRange(st,0,kHead,true);
   if(st.moovOff>=kHead){ // faststart moov already in head range
     st.prefetchBytes+=prefetchLocalRange(st,st.moovOff,
       std::min<int64_t>(st.moovSize,192*1024*1024),true);
+  }
+  if(st.hasMfra){
+    st.prefetchBytes+=prefetchLocalRange(st,st.mfraOff,
+      std::min<int64_t>(st.mfraSize,192*1024*1024),true);
   }
   int64_t moofBudget=64*1024*1024;
   for(auto& m:moofs){
@@ -1003,6 +1162,13 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       // extra index jump-reads on cold open. Duration/seek are
       // unaffected (track tables, not chapter table).
       av_dict_set(&opt,"ignore_chapters","1",0);
+      // Fragmented MP4 with mfra index: use_mfra_for=pts stops
+      // libav scanning every moof at open (user file B: 3724
+      // seeks, openMs=24670 cold). Duration then reads as the
+      // first fragment only; lavio.fragDurSec (tfra) overrides
+      // it at seekinfo. No mfra -> option unset, scan remains.
+      if(lavio.fragmented&&lavio.hasMfra)
+        av_dict_set(&opt,"use_mfra_for","pts",0);
     }else{
       av_dict_set(&opt,"reconnect","1",0);
       av_dict_set(&opt,"reconnect_delay_max","2",0);
@@ -1036,10 +1202,13 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       if(dot!=std::string::npos&&(slash==std::string::npos||dot>slash)&&url.size()-dot<=10)
         ext=url.substr(dot+1);
       for(char&ch:ext)if(!isalnum((unsigned char)ch)&&ch!='+'&&ch!='-')ch='_';
-      char b[320];snprintf(b,sizeof b,"step open ext=%s pathBytes=%zu local=%d relay=%d attempt=%d avio=%s moovOff=%lld moovSize=%lld prefetchMs=%lld prefetchBytes=%lld",
+      char b[768];snprintf(b,sizeof b,"step open ext=%s pathBytes=%zu local=%d relay=%d attempt=%d avio=%s moovOff=%lld moovSize=%lld prefetchMs=%lld prefetchBytes=%lld frag=%d mfra=%d mfraOff=%lld mfraSize=%lld fragDur=%.3f boxes=%s",
         ext.c_str(),url.size(),isLocal?1:0,isRelay?1:0,retries,lavioPb?(lavio.mmap?"mmap":"file"):"default",
         (long long)lavio.moovOff,(long long)lavio.moovSize,
-        (long long)lavio.prefetchMs,(long long)lavio.prefetchBytes);out(b); }
+        (long long)lavio.prefetchMs,(long long)lavio.prefetchBytes,
+        lavio.fragmented?1:0,lavio.hasMfra?1:0,
+        (long long)lavio.mfraOff,(long long)lavio.mfraSize,lavio.fragDurSec,
+        lavio.boxList.empty()?"-":lavio.boxList.c_str());out(b); }
     auto openT0=av_gettime();
     // Open+find deadline is ONLY an anti-wedge guard now: local
     // and relay 60s, direct network 15s (rw_timeout already
@@ -1059,14 +1228,16 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     const AVInputFormat* fmt=isRelay?av_find_input_format("mpegts"):nullptr;
     int openErr=avformat_open_input(&ic,url.c_str(),fmt,&opt);
     av_dict_free(&opt);
-    {char b[384];snprintf(b,sizeof b,"step open_input done openMs=%lld err=%d timeout=%d avio=%s bytesRead=%lld seekCount=%lld fileSize=%lld realSeek=%lld querySeek=%lld moovOff=%lld moovSize=%lld prefetchMs=%lld prefetchBytes=%lld jumpPrefetchBytes=%lld",
+    {char b[512];snprintf(b,sizeof b,"step open_input done openMs=%lld err=%d timeout=%d avio=%s bytesRead=%lld seekCount=%lld fileSize=%lld realSeek=%lld querySeek=%lld moovOff=%lld moovSize=%lld prefetchMs=%lld prefetchBytes=%lld jumpPrefetchBytes=%lld fmt=%s frag=%d mfra=%d fragDur=%.3f",
       (long long)((av_gettime()-openT0)/1000),openErr,ictx.timedOut.load()?1:0,
       lavioPb?(lavio.mmap?"mmap":"file"):"default",
       (long long)lavio.bytesRead,lavio.seekCount,(long long)lavio.size,
       lavio.realSeekCount,lavio.querySeekCount,
       (long long)lavio.moovOff,(long long)lavio.moovSize,
       (long long)lavio.prefetchMs,(long long)lavio.prefetchBytes,
-      (long long)lavio.jumpPrefetchBytes);out(b);}
+      (long long)lavio.jumpPrefetchBytes,
+      (openErr>=0&&ic->iformat&&ic->iformat->name)?ic->iformat->name:"-",
+      lavio.fragmented?1:0,lavio.hasMfra?1:0,lavio.fragDurSec);out(b);}
     if(openErr>=0&&av_gettime()-openT0>softBudgetUs){
       // Slow open that SUCCEEDED: warn and play. Rejecting it
       // (old hard deadline) left the user with no picture after
@@ -1225,11 +1396,26 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
          double d=ic->streams[idx]->duration*av_q2d(ic->streams[idx]->time_base);
          if(d>streamDur)streamDur=d;}}}
     if(durSec<=0)durSec=streamDur;
+    // Fragmented + mfra: libav duration is the first fragment
+    // only (~1s on a 2h file); tfra-derived fragDurSec is the
+    // real length. Only override when clearly larger so a
+    // bogus tfra parse cannot shrink a correct duration.
+    if(lavio.fragDurSec>0&&(durSec<=0||lavio.fragDurSec>durSec*1.5))
+      durSec=lavio.fragDurSec;
     bool isHls=ic->iformat&&ic->iformat->name&&strstr(ic->iformat->name,"hls");
     int seekable=(durSec>0&&(isLocal||(ic->pb&&ic->pb->seekable)||isHls))?1:0;
     g_durSec=durSec; g_seekable=seekable; g_posSec=seekSec>0?seekSec:0;
-    {char b[192];snprintf(b,sizeof b,"seekinfo seekable=%d duration=%.3f findInfo=%d streamDur=%.3f local=%d",
-      seekable,durSec,didFindInfo?1:0,streamDur,isLocal?1:0);out(b);}
+    {char b[384];snprintf(b,sizeof b,"seekinfo seekable=%d duration=%.3f findInfo=%d streamDur=%.3f local=%d fmt=%s frag=%d mfra=%d fragDur=%.3f v=%s %dx%d nbFrames=%lld a=%s sr=%d ch=%d",
+      seekable,durSec,didFindInfo?1:0,streamDur,isLocal?1:0,
+      (ic->iformat&&ic->iformat->name)?ic->iformat->name:"-",
+      lavio.fragmented?1:0,lavio.hasMfra?1:0,lavio.fragDurSec,
+      vi>=0?avcodec_get_name(ic->streams[vi]->codecpar->codec_id):"-",
+      vi>=0?ic->streams[vi]->codecpar->width:0,
+      vi>=0?ic->streams[vi]->codecpar->height:0,
+      vi>=0?(long long)ic->streams[vi]->nb_frames:0LL,
+      ai>=0?avcodec_get_name(ic->streams[ai]->codecpar->codec_id):"-",
+      ai>=0?ic->streams[ai]->codecpar->sample_rate:0,
+      ai>=0?ic->streams[ai]->codecpar->ch_layout.nb_channels:0);out(b);}
     if(seekSec>0.5){
       if(seekable){
         int64_t ts=llround(seekSec*AV_TIME_BASE)+(ic->start_time!=AV_NOPTS_VALUE?ic->start_time:0);

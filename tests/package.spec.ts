@@ -168,6 +168,31 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('192*1024*1024');
     expect(native).toContain('const int64_t kHead=4*1024*1024;');
   });
+  it('fragmented mp4 mfra index stops moof scan (user 16:47 file B 3724 seeks)', () => {
+    const native = read('native/ijkplayer/ijkplayer_live.cpp');
+    const ci = read('scripts/ci-player-test.cjs');
+    const ps1 = read('scripts/ci-selftest.ps1');
+    // Small head moov + moof = fragmented (empty_moov): box walk
+    // must not stop at moov, must detect moof, locate mfra via
+    // mfro trailer, and pass use_mfra_for=pts so libav does not
+    // scan every moof at open. Duration from tfra overrides
+    // libav's first-fragment duration in that mode.
+    expect(native).toContain('st.fragmented=true');
+    expect(native).toContain('memcmp(tail+4,"mfro",4)');
+    expect(native).toContain('parseMfraDuration(st);');
+    expect(native).toContain('av_dict_set(&opt,"use_mfra_for","pts",0);');
+    expect(native).toContain('lavio.fragDurSec>durSec*1.5');
+    expect(native).toContain('boxes=%s');
+    expect(native).toContain('fmt=%s frag=%d mfra=%d fragDur=%.3f');
+    // Box walk handles 64-bit largesize and size=0.
+    expect(native).toContain('if(sz32==1){ hdrLen=16; boxSize=(int64_t)be64at(hdr+8); }');
+    expect(native).toContain('else if(sz32==0){ boxSize=limit-off; }');
+    // CI fragmented sample gates seek collapse + tfra duration.
+    expect(ps1).toContain('empty_moov+default_base_moof');
+    expect(ps1).toContain("CI_FRAGMP4");
+    expect(ci).toContain('fragmp4 seekCount=');
+    expect(ci).toContain('moovOff + moovSize >= bigSize - 4096');
+  });
   it('保活 button after every 清空, main-process prune + persist', () => {
     const app = read('src/renderer/App.tsx');
     const main = read('src/main/index.ts');
