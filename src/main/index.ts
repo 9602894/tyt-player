@@ -295,6 +295,37 @@ async function runSelfTest(): Promise<void> {
       }
       steps.push('modal-restore:ok');
     }
+    // 备注 (user 2026-12-30 16:47): right-click the playlist
+    // item (must not start playback / not be covered), choose
+    // 备注…, type a name, save; playlist + now-playing title
+    // show the remark, modal closes and picture restores.
+    await js(`(() => { const item = document.querySelector('.panel-item');
+      if (!item) throw new Error('no playlist item for remark test');
+      const r = item.getBoundingClientRect();
+      item.dispatchEvent(new MouseEvent('contextmenu',
+        { bubbles: true, clientX: r.right - 10, clientY: r.top + 10 })); })()`);
+    await waitFor(`!!document.querySelector('.ctx-menu')`, 10000, 'remark-menu');
+    await js(`[...document.querySelectorAll('.ctx-menu button')]
+      .find((b) => b.textContent.includes('备注'))?.click()`);
+    await waitFor(`!!document.querySelector('.modal input')`, 10000, 'remark-editor');
+    await js(`(() => { const input = document.querySelector('.modal input');
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'CI备注名');
+      input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await js(`[...document.querySelectorAll('.modal button')]
+      .find((b) => b.textContent === '保存')?.click()`);
+    await waitFor(`!document.querySelector('.modal') &&
+      document.querySelector('.panel-item .pname')?.textContent === 'CI备注名'`,
+      10000, 'remark-save');
+    {
+      const t0 = Date.now();
+      while (controller.modalPictureState().open || controller.modalPictureState().hidForModal) {
+        if (Date.now() - t0 > 5000) throw new Error(`remark picture not restored ${JSON.stringify(controller.modalPictureState())}`);
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      steps.push('remark-restore:ok');
+    }
     // Screenshot with controls forced visible: pause (controls stay
     // shown while paused) + mousemove poke. capturePage cannot see
     // the native owned-popup picture (that area is black), so the

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AUDIO_EXTS, MEDIA_EXTS, VIDEO_EXTS, displayName, isAudioPath, isHttpUrl, nextIndex, prevIndex, sortPlaylist } from '../shared/media';
 import { progressRatio, removeHistory, resumePosition, upsertHistory, type HistoryItem } from '../shared/history';
 import { pruneFeedback } from '../shared/prune';
+import { displayLabel, remarkOf, remarkTooltip, setRemark, type Remarks } from '../shared/remarks';
 import { cueAt, parseSrt, type Cue } from '../shared/srt';
 import { ASPECTS, SPEEDS, clampPos, formatTime, ratioOf } from '../shared/progress';
 
@@ -35,13 +36,19 @@ export default function App() {
   const [seekDrag, setSeekDrag] = useState<number | null>(null);
   const [loadElapsed, setLoadElapsed] = useState(0);
   const [pruneMsg, setPruneMsg] = useState('');
+  // 备注: per-path display names shown only in this program
+  // (original file never renamed); no remark -> original name.
+  const [remarks, setRemarks] = useState<Remarks>({});
+  const [ctxMenu, setCtxMenu] = useState<null | { path: string; x: number; y: number }>(null);
+  const [remarkEdit, setRemarkEdit] = useState<null | { path: string }>(null);
+  const [remarkText, setRemarkText] = useState('');
 
   const stageRef = useRef<HTMLDivElement>(null);
   const hideTimer = useRef<number | null>(null);
   const restoreTimer = useRef<number | null>(null);
   const basePos = useRef({ pos: 0, at: Date.now() });
-  const stateRef = useRef({ current, playlist, history, prefs, st, fullscreen });
-  stateRef.current = { current, playlist, history, prefs, st, fullscreen };
+  const stateRef = useRef({ current, playlist, history, prefs, st, fullscreen, remarks });
+  stateRef.current = { current, playlist, history, prefs, st, fullscreen, remarks };
   const prevVolume = useRef(0.8);
   const lastSubText = useRef('');
   const lastHistorySave = useRef(0);
@@ -65,6 +72,9 @@ export default function App() {
   }, []);
   const saveHistory = useCallback((list: HistoryItem[]) => {
     setHistory(list); void window.tyt.saveStore({ history: list });
+  }, []);
+  const saveRemarks = useCallback((next: Remarks) => {
+    setRemarks(next); void window.tyt.saveStore({ remarks: next });
   }, []);
 
   const recordHistory = useCallback((path: string, position: number, duration: number) => {
@@ -163,8 +173,8 @@ export default function App() {
   // ---- init: store, state events, open-paths, fullscreen sync ----
   useEffect(() => {
     void (async () => {
-      const store = await window.tyt.getStore() as { history: HistoryItem[]; playlist: string[]; prefs: Prefs };
-      setHistory(store.history || []); setPlaylist(store.playlist || []);
+      const store = await window.tyt.getStore() as { history: HistoryItem[]; playlist: string[]; prefs: Prefs; remarks?: Remarks };
+      setHistory(store.history || []); setPlaylist(store.playlist || []); setRemarks(store.remarks || {});
       if (store.prefs) { setPrefs(store.prefs); prevVolume.current = store.prefs.volume || 0.8; }
     })();
     const offState = window.tyt.onState((s) => {
@@ -236,6 +246,7 @@ export default function App() {
       seek: (sec: number) => seekTo(sec),
       setSpeed: (x: number) => { savePrefs({ speed: x }); void window.tyt.speed(x); },
       playIndex,
+      remarks: () => stateRef.current.remarks,
     };
   }, [displayPos, playIndex, savePrefs, seekTo]);
 
@@ -309,7 +320,7 @@ export default function App() {
   // state, so the effect below always restores. Click handlers
   // additionally pre-hide before showing the modal so there is
   // not even a one-frame covered flash.
-  useEffect(() => { void window.tyt.setModal(urlOpen || !!about); }, [urlOpen, about]);
+  useEffect(() => { void window.tyt.setModal(urlOpen || !!about || !!remarkEdit); }, [urlOpen, about, remarkEdit]);
   const openUrlModal = async () => { await window.tyt.setModal(true); setUrlOpen(true); };
   const openAbout = async () => {
     const a = await window.tyt.about() as Record<string, string>;
@@ -317,6 +328,40 @@ export default function App() {
     setProxyInfo(p.mode === 'system' ? `自动跟随系统代理 ${p.url || `(PAC ${p.pacUrl})`}` : '直连（系统代理未开）');
     await window.tyt.setModal(true);
     setAbout(a);
+  };
+
+  // 备注 right-click menu: clamped to the right edge so it
+  // always sits over the panel, never under the native picture
+  // popup (which only covers the stage). Right-click must not
+  // start playback -- it only opens this menu.
+  const openCtxMenu = (e: React.MouseEvent, path: string) => {
+    e.preventDefault(); e.stopPropagation();
+    setCtxMenu({ path,
+      x: Math.max(8, Math.min(e.clientX, window.innerWidth - 176)),
+      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 120)) });
+  };
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onEsc = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
+    window.addEventListener('click', close);
+    window.addEventListener('resize', close);
+    window.addEventListener('keydown', onEsc);
+    return () => { window.removeEventListener('click', close);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('keydown', onEsc); };
+  }, [ctxMenu]);
+  const openRemarkEditor = async (path: string) => {
+    setCtxMenu(null);
+    setRemarkText(remarkOf(stateRef.current.remarks, path));
+    await window.tyt.setModal(true); // pre-hide picture, no covered flash
+    setRemarkEdit({ path });
+  };
+  const saveRemarkEdit = () => {
+    if (!remarkEdit) return;
+    // Empty input clears the remark (falls back to original name).
+    saveRemarks(setRemark(stateRef.current.remarks, remarkEdit.path, remarkText));
+    setRemarkEdit(null);
   };
 
   const duration = st.duration;
@@ -376,8 +421,9 @@ export default function App() {
                         onClick={() => void pruneAlive()}>保活</button></span></div>
                     {pruneMsg && <div className="prune-msg">{pruneMsg}</div>}
                     {history.slice(0, 6).map((h) => (
-                      <div key={h.path} className="recent-item" onDoubleClick={() => void play(h.path)}>
-                        <span className="recent-name" title={h.path}>{h.name}</span>
+                      <div key={h.path} className="recent-item" onDoubleClick={() => void play(h.path)}
+                        onContextMenu={(e) => openCtxMenu(e, h.path)}>
+                        <span className="recent-name" title={remarkTooltip(h.path, remarks)}>{displayLabel(h.path, remarks)}</span>
                         <span className="recent-pos">{formatTime(h.position)}{h.duration > 0 ? ` / ${formatTime(h.duration)}` : ''}</span>
                         <span className="recent-bar"><i style={{ width: `${progressRatio(h) * 100}%` }} /></span>
                         <button className="link" onClick={() => void play(h.path)}>续播</button>
@@ -391,12 +437,12 @@ export default function App() {
             {playing && !st.started && !st.error && (
               <div className="loading">
                 <div>正在打开…{loadElapsed > 0 ? ' 已等待 ' + loadElapsed + ' 秒' : ''}</div>
-                <div className="loading-name" title={current}>{displayName(current)}</div>
+                <div className="loading-name" title={remarkTooltip(current, remarks)}>{displayLabel(current, remarks)}</div>
                 {loadElapsed >= 8 && <div className="hint">文件较大或磁盘较慢时需要多等一会；超过 65 秒无画面会自动报错</div>}
               </div>
             )}
             {playing && (isAudioPath(current) || st.audioOnly) && st.started && (
-              <div className="audio-cover"><div className="empty-icon">♪</div><div>{displayName(current)}</div></div>
+              <div className="audio-cover"><div className="empty-icon">♪</div><div title={remarkTooltip(current, remarks)}>{displayLabel(current, remarks)}</div></div>
             )}
             {st.error && (
               <div className="error-box">播放失败：{st.error}
@@ -426,7 +472,7 @@ export default function App() {
                   onClick={() => playIndex(nextIndex(currentIndex, playlist.length))}>⏭</button>
                 <button title="停止" onClick={stop} disabled={!playing}>⏹</button>
                 <span className="time">{formatTime(seekDrag ?? displayPos)} / {duration > 0 ? formatTime(duration) : (st.live ? '直播' : '--:--')}</span>
-                <span className="now-name" title={current}>{playing ? displayName(current) : ''}</span>
+                <span className="now-name" title={playing ? remarkTooltip(current, remarks) : ''}>{playing ? displayLabel(current, remarks) : ''}</span>
                 <span className="spacer" />
                 <button title={prefs.muted ? '恢复声音' : '静音'} onClick={toggleMute}>{prefs.muted || prefs.volume === 0 ? '🔇' : '🔊'}</button>
                 <input className="volume" type="range" min={0} max={1} step={0.01}
@@ -479,9 +525,10 @@ export default function App() {
                 <div className="panel-list">
                   {playlist.map((p, i) => (
                     <div key={`${p}-${i}`} className={`panel-item${p === current ? ' current' : ''}`}
-                      onDoubleClick={() => playIndex(i)} title={p}>
+                      onDoubleClick={() => playIndex(i)} onContextMenu={(e) => openCtxMenu(e, p)}
+                      title={remarkTooltip(p, remarks)}>
                       <span className="idx">{p === current ? '▶' : i + 1}</span>
-                      <span className="pname">{displayName(p)}</span>
+                      <span className="pname">{displayLabel(p, remarks)}</span>
                       <button className="link" onClick={() => savePlaylist(playlist.filter((_, j) => j !== i))}>删除</button>
                     </div>
                   ))}
@@ -496,8 +543,9 @@ export default function App() {
                 {pruneMsg && <div className="prune-msg">{pruneMsg}</div>}
                 <div className="panel-list">
                   {history.map((h) => (
-                    <div key={h.path} className="panel-item" onDoubleClick={() => void play(h.path)} title={h.path}>
-                      <span className="pname">{h.name}</span>
+                    <div key={h.path} className="panel-item" onDoubleClick={() => void play(h.path)}
+                      onContextMenu={(e) => openCtxMenu(e, h.path)} title={remarkTooltip(h.path, remarks)}>
+                      <span className="pname">{displayLabel(h.path, remarks)}</span>
                       <span className="recent-pos">{formatTime(h.position)}</span>
                       <button className="link" onClick={() => void play(h.path)}>续播</button>
                       <button className="link" onClick={() => saveHistory(removeHistory(history, h.path))}>删除</button>
@@ -511,6 +559,35 @@ export default function App() {
         )}
       </div>
 
+      {ctxMenu && (
+        <div className="ctx-menu" style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
+          <button onClick={() => void openRemarkEditor(ctxMenu.path)}>
+            {remarkOf(remarks, ctxMenu.path) ? '修改备注…' : '备注…'}</button>
+          {remarkOf(remarks, ctxMenu.path) && (
+            <button onClick={() => {
+              saveRemarks(setRemark(stateRef.current.remarks, ctxMenu.path, ''));
+              setCtxMenu(null);
+            }}>清除备注</button>
+          )}
+        </div>
+      )}
+      {remarkEdit && (
+        <div className="modal-mask" onClick={() => setRemarkEdit(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h3>备注</h3>
+            <p className="remark-original" title={remarkEdit.path}>原名称：{displayName(remarkEdit.path)}</p>
+            <input autoFocus placeholder="输入备注名（只在程序里显示，不改原文件；留空保存则清除备注）"
+              value={remarkText} onChange={(e) => setRemarkText(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') saveRemarkEdit();
+                else if (e.key === 'Escape') setRemarkEdit(null); }} />
+            <div className="modal-actions">
+              <button onClick={() => setRemarkEdit(null)}>取消</button>
+              <button className="primary" onClick={saveRemarkEdit}>保存</button>
+            </div>
+          </div>
+        </div>
+      )}
       {urlOpen && (
         <div className="modal-mask" onClick={() => setUrlOpen(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>

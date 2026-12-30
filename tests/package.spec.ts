@@ -205,7 +205,7 @@ describe('product identity + single ijkplayer kernel', () => {
     // Renderer modals report open/close; click handlers pre-hide.
     expect(main).toContain("ipcMain.handle('player:modal'");
     expect(preload).toContain("ipcRenderer.invoke('player:modal', open)");
-    expect(app).toContain('void window.tyt.setModal(urlOpen || !!about)');
+    expect(app).toContain('void window.tyt.setModal(urlOpen || !!about || !!remarkEdit)');
     expect(app).toContain('await window.tyt.setModal(true); setUrlOpen(true);');
     // Started/seek during a modal must not re-show the picture;
     // restore re-syncs rect. Playback is not auto-paused.
@@ -216,6 +216,35 @@ describe('product identity + single ijkplayer kernel', () => {
     // CI app-host drives 打开网址 modal hide/restore for real.
     expect(main).toContain("'modal-hide:ok'");
     expect(main).toContain("'modal-restore:ok'");
+  });
+  it('备注 right-click menu + editor, no length limit (user 16:47)', () => {
+    const app = read('src/renderer/App.tsx');
+    const store = read('src/main/store.ts');
+    // Right-click on playlist/history/recent opens the menu
+    // (preventDefault, no playback), clamped over the panel.
+    expect((app.match(/onContextMenu=\{\(e\) => openCtxMenu\(e, /g) || []).length).toBe(3);
+    expect(app).toContain('e.preventDefault(); e.stopPropagation();');
+    expect(app).toContain('window.innerWidth - 176');
+    expect(app).toContain("'修改备注…' : '备注…'");
+    expect(app).toContain('>清除备注</button>');
+    // Editor is a renderer modal: pre-hide + gate effect, so
+    // the picture never covers it; empty save clears.
+    expect(app).toContain('await window.tyt.setModal(true); // pre-hide picture, no covered flash');
+    expect(app).toContain('saveRemarks(setRemark(stateRef.current.remarks, remarkEdit.path, remarkText))');
+    // No length limit anywhere: no maxLength on the input.
+    expect(app).not.toContain('maxLength');
+    // Display: remark everywhere, tooltip original name + path.
+    expect((app.match(/displayLabel\(/g) || []).length).toBeGreaterThanOrEqual(5);
+    expect(app).toContain('remarkTooltip(p, remarks)');
+    // Persistence: remarks in the data store, patch merge keeps
+    // the library when lists are cleared/pruned.
+    expect(store).toContain('remarks: sanitizeRemarks(raw.remarks)');
+    expect(store).toContain('remarks: patch.remarks ? sanitizeRemarks(patch.remarks) : cur.remarks');
+    // CI app-host drives right-click -> 备注 -> save for real.
+    const main = read('src/main/index.ts');
+    expect(main).toContain("'remark-menu'");
+    expect(main).toContain("'remark-save'");
+    expect(main).toContain("'remark-restore:ok'");
   });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');
