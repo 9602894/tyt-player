@@ -151,9 +151,11 @@ describe('open guard: long CJK filename / pre-flight / watchdog (user log 2026-1
     expect(localFileError({ isFile: true, size: 0 })).toContain('大小为 0');
     expect(localFileError({ isFile: true, size: 12345 })).toBe('');
   });
-  it('watchdog window is finite and after the native 20s open deadline', () => {
-    expect(OPEN_WATCHDOG_MS).toBeGreaterThan(20000);
-    expect(OPEN_WATCHDOG_MS).toBeLessThanOrEqual(30000);
+  it('watchdog window is finite and after the native 60s anti-wedge deadline', () => {
+    // Must not kill a slow cold open that is about to succeed:
+    // native deadline is 60s anti-wedge, slow success plays.
+    expect(OPEN_WATCHDOG_MS).toBeGreaterThan(60000);
+    expect(OPEN_WATCHDOG_MS).toBeLessThanOrEqual(70000);
   });
 });
 

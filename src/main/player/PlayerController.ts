@@ -208,8 +208,8 @@ export class PlayerController {
       buffered: this.buffered, paused: this.paused };
   }
   private emit(): void { try { this.win?.webContents.send('player:state', this.state()); } catch { /* ignore */ } }
-  // Open watchdog: native open/find_stream_info has its own 20s
-  // interrupt deadline, but if the kernel ever wedges somewhere the
+  // Open watchdog: native open/find_stream_info has its own 60s
+  // anti-wedge deadline, but if the kernel ever wedges somewhere the
   // interrupt callback cannot reach (blocked disk read, driver),
   // the UI must still get an error instead of a black screen with
   // no feedback (user log 2026-12-30 13:18: step open, then

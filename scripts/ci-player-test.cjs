@@ -163,12 +163,17 @@ async function main() {
   // --- big moov-at-tail mp4: mmap AVIO open gate ---
   // User cold open: 32KB AVIO openMs=8478, then 1MB buffer +
   // SEQUENTIAL_SCAN made it 20291 (seek discards buffer, refill
-  // amplification). Local files now open memory-mapped: only
-  // touched pages fault in. CI disk is fast/warm so absolute
-  // cold speed is NOT proven here; this asserts avio=mmap is
-  // really used, open IO volume (bytesRead) is a small fraction
-  // of the file, open stays under a ceiling, and seek + ended
-  // work through the mapping.
+  // amplification). mmap + 64KB buffer was STILL 20008 with
+  // bytesRead=211MB = 3223 seeks x 64KB refill: buffer size is
+  // the amplification factor. AVIO buffer is now 4KB (one
+  // page), expected bytesRead ~13MB on that file. CI disk is
+  // fast/warm so absolute cold speed is NOT proven here; this
+  // asserts avio=mmap is really used, open IO volume stays
+  // under a cap tight enough to catch a 64KB-buffer regression
+  // (this 30s sample: 1MB head probe + small moov, so >2MB or
+  // >5% of file means refill amplification is back), open
+  // stays under a ceiling, frame advance/fps hold with the
+  // small buffer, and seek + ended work through the mapping.
   mark = lines.length;
   const bigT0 = Date.now();
   const bigSize = require('node:fs').statSync(files.bigmp4).size;
@@ -183,7 +188,7 @@ async function main() {
   const bigFirstMs = Number(/firstFrameMs=(\d+)/.exec(bigStarted)?.[1]);
   assert(bigOpenMs >= 0 && bigOpenMs < 3000, `bigmp4 openMs=${bigOpenMs} (${bigOpenDone})`);
   assert(bigFirstMs >= 0 && bigFirstMs < 6000, `bigmp4 firstFrameMs=${bigFirstMs}`);
-  assert(bigBytes > 0 && bigBytes <= Math.max(bigSize * 0.2, 4 * 1024 * 1024),
+  assert(bigBytes > 0 && bigBytes <= Math.max(bigSize * 0.05, 2 * 1024 * 1024),
     `bigmp4 open bytesRead=${bigBytes} fileSize=${bigSize} (${bigOpenDone})`);
   assert(bigSeeks > 0, `bigmp4 seekCount=${bigSeeks} (${bigOpenDone})`);
   perf = await waitPerf((p) => p.frames >= 20, 20000, 'bigmp4 advance');

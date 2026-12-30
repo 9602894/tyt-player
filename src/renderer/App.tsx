@@ -357,7 +357,7 @@ export default function App() {
               <div className="loading">
                 <div>正在打开…{loadElapsed > 0 ? ' 已等待 ' + loadElapsed + ' 秒' : ''}</div>
                 <div className="loading-name" title={current}>{displayName(current)}</div>
-                {loadElapsed >= 8 && <div className="hint">文件较大或磁盘较慢时需要多等一会；超过 25 秒无画面会自动报错</div>}
+                {loadElapsed >= 8 && <div className="hint">文件较大或磁盘较慢时需要多等一会；超过 65 秒无画面会自动报错</div>}
               </div>
             )}
             {playing && (isAudioPath(current) || st.audioOnly) && st.started && (

@@ -117,17 +117,21 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(ctl).toContain('文件预读进缓存');
     // Every local file (not just first) opens memory-mapped:
     // 1MB buffer + SEQUENTIAL_SCAN was a real-machine regression
-    // (openMs 20291, seek refill amplification). mmap demand-
-    // pages only touched pages; fallback is 64KB RANDOM_ACCESS.
-    // Lifecycle via closeIc on all paths, deadline in callbacks,
-    // IO counters logged for one-log diagnosis.
+    // (openMs 20291, seek refill amplification), and mmap +
+    // 64KB buffer was still openMs=20008 bytesRead=211MB =
+    // 3223 seeks x 64KB refill (2026-12-30 13:50): buffer size
+    // IS the amplification factor, so AVIO buffer is 4KB (one
+    // page) for mmap and file fallback alike. Lifecycle via
+    // closeIc on all paths, deadline in callbacks, IO counters
+    // logged for one-log diagnosis.
     expect(native).toContain('CreateFileMappingW(h,nullptr,PAGE_READONLY,0,0,nullptr)');
     expect(native).toContain('MapViewOfFile(st.mapping,FILE_MAP_READ,0,0,0)');
     expect(native).toContain('UnmapViewOfFile(st.view)');
     expect(native).toContain('closeLocalAvio(lavio);');
     expect(native).toContain('FILE_FLAG_RANDOM_ACCESS');
     expect(native).not.toContain('FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN');
-    expect(native).toContain('const int kAvioBuf=64*1024;');
+    expect(native).toContain('const int kAvioBuf=4*1024;');
+    expect(native).not.toContain('kAvioBuf=64*1024');
     expect(native).toContain('avio_alloc_context(buf,kAvioBuf,0,&st,localAvioRead,nullptr,localAvioSeek)');
     expect(native).toContain('ic->flags|=AVFMT_FLAG_CUSTOM_IO;');
     expect(native).toContain('avio_context_free(&lavioPb)');
@@ -135,9 +139,13 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('bytesRead=%lld seekCount=%lld fileSize=%lld');
     expect(native).toContain('EXCEPTION_EXECUTE_HANDLER');
     expect(native).toContain('AVSEEK_SIZE');
-    // Hard open deadline: success past the budget is a timeout.
-    expect(native).toContain('open succeeded past deadline');
-    expect(native).toContain('find_stream_info succeeded past deadline');
+    // Slow-but-successful open plays (warn only); the 60s
+    // deadline is anti-wedge only. Rejecting a 20s success
+    // left the user with error-final and no picture.
+    expect(native).toContain('warn open slow');
+    expect(native).toContain('warn find_stream_info slow');
+    expect(native).toContain('long long openBudgetUs=(isLocal||isRelay?60:15)*1000000LL;');
+    expect(native).not.toContain('succeeded past deadline');
     // No per-file kernel reload: hw device + presenter are cached
     // process-wide, ensure() inits once per hwnd.
     expect(native).toContain('static AVBufferRef* g_hwdev=nullptr; // D3D11VA device, process-wide');

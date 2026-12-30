@@ -622,8 +622,21 @@ struct OpenInterruptCtx{
 // Mapping the whole file instead: read=memcpy, seek=pointer
 // move, the OS pages in only the pages actually touched (file
 // head probe + moov tables + first packets), no amplification.
+// BUT the AVIO buffer size is itself the amplification factor:
+// user log 2026-12-30 13:50, mmap + 64KB buffer: openMs=20008,
+// bytesRead=211419136, seekCount=3223 -- 3223 seeks x 64KB
+// buffer refill = 211MB faulted in at cold-disk/AV page-in
+// rate (~10MB/s = ~20s). The mov demuxer jump-reads sample
+// tables thousands of times; every seek discards the AVIO
+// buffer and libav refills it completely. So the buffer is
+// 4KB (one page): a seek faults in only the page(s) actually
+// read, expected bytesRead ~3223x4KB = ~13MB, open ~1-2s at
+// the same page-in rate. Playback is sequential: 4KB fills
+// just mean more read callbacks, and mmap memcpy / ReadFile
+// of 4KB is cheap even at high bitrate (10MB/s = 2500 fills/s,
+// negligible CPU); CI gates frame advance/fps on this.
 // Mapping failure (huge file, network drive, locked) falls back
-// to plain file IO with a modest 64KB buffer and
+// to plain file IO with the same 4KB buffer and
 // FILE_FLAG_RANDOM_ACCESS (demuxer access is seek-heavy, never
 // sequential-scan). Share mode allows reading a file still being
 // downloaded; mapped length is the size at open, reads past it
@@ -724,8 +737,13 @@ static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOCon
       else{CloseHandle(st.mapping);st.mapping=nullptr;}
     }
   }
-  const int kAvioBuf=64*1024;
-  unsigned char* buf=(unsigned char*)av_malloc(kAvioBuf);
+  // 4KB = one page: seek refill faults in only what is read
+  // (64KB amplified cold open to 211MB/20s, see above). Same
+  // size for the file-IO fallback: cold jump-reads amplify
+  // there too, and sequential playback throughput is unaffected
+  // in practice (OS readahead + cheap small reads).
+  const int kAvioBuf=4*1024;
+  unsigned char* buf=(unsigned char*)av_malloc(kAvioBuf+64); // +padding libav may over-read
   if(!buf){closeLocalAvio(st);return false;}
   AVIOContext* pb=avio_alloc_context(buf,kAvioBuf,0,&st,localAvioRead,nullptr,localAvioSeek);
   if(!pb){av_free(buf);closeLocalAvio(st);return false;}
@@ -795,6 +813,11 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       // track tables are the only tail reads. bigProbe (5MB/5s)
       // escalates once only if stream info came back incomplete.
       // bytesRead in the open logs proves the actual volume.
+      // seekCount=3223 on the user's 2h mp4 is normal mov
+      // behavior (per-track sample tables jump-read), not probe
+      // churn: the 1MB head probe is sequential. The fix for
+      // the amplification is the 4KB AVIO buffer, not fewer
+      // seeks.
       av_dict_set(&opt,"analyzeduration",bigProbe?"5000000":"1000000",0);
       av_dict_set(&opt,"probesize",bigProbe?"5242880":"1048576",0);
     }else{
@@ -833,12 +856,17 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       char b[224];snprintf(b,sizeof b,"step open ext=%s pathBytes=%zu local=%d relay=%d attempt=%d avio=%s",
         ext.c_str(),url.size(),isLocal?1:0,isRelay?1:0,retries,lavioPb?(lavio.mmap?"mmap":"file"):"default");out(b); }
     auto openT0=av_gettime();
-    // Open+find deadline: generous for a slow disk / moov-at-tail
-    // big file, finite so the UI always gets an answer. Local and
-    // relay 20s, direct network 15s (rw_timeout already bounds
-    // individual reads there). Controller watchdog (25s) is the
-    // second line if IO blocks where the callback cannot run.
-    long long openBudgetUs=(isLocal||isRelay?20:15)*1000000LL;
+    // Open+find deadline is ONLY an anti-wedge guard now: local
+    // and relay 60s, direct network 15s (rw_timeout already
+    // bounds individual reads there). A slow-but-successful open
+    // must play, not error: user log 2026-12-30 13:50, mmap
+    // open succeeded at 20.0s and the old 20s hard deadline
+    // turned it into error-final with no picture at all --
+    // worse than waiting. Past the 20s soft mark we log a warn
+    // and continue. Controller watchdog (65s) is the second
+    // line if IO blocks where the callback cannot run.
+    long long openBudgetUs=(isLocal||isRelay?60:15)*1000000LL;
+    long long softBudgetUs=20*1000000LL;
     ictx.deadlineUs=openT0+openBudgetUs;
     // Relay stream is always MPEG-TS (HLS relay concatenates TS
     // segments): naming the demuxer skips format probing entirely.
@@ -850,20 +878,19 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       (long long)((av_gettime()-openT0)/1000),openErr,ictx.timedOut.load()?1:0,
       lavioPb?(lavio.mmap?"mmap":"file"):"default",
       (long long)lavio.bytesRead,lavio.seekCount,(long long)lavio.size);out(b);}
-    if(openErr>=0&&ictx.timedOut.load()&&gen==g_gen.load()&&!g_quit.load()){
-      // Hard deadline: open_input returned success only after the
-      // budget expired (a single blocked read finished late, or
-      // the demuxer never polled the interrupt callback again).
-      // timeout=1 must not continue as if normal (user log
-      // 2026-12-30 13:42: openMs=20291 timeout=1, then played
-      // 1.6s later). Fail fatally; a retry hits warm cache.
-      char b[256];snprintf(b,sizeof b,"error open timeout after %lldms (open succeeded past deadline, bytesRead=%lld seekCount=%lld)",
+    if(openErr>=0&&av_gettime()-openT0>softBudgetUs){
+      // Slow open that SUCCEEDED: warn and play. Rejecting it
+      // (old hard deadline) left the user with no picture after
+      // a 20s wait (2026-12-30 13:50). Give find_stream_info
+      // its own anti-wedge window so a 59s open does not get
+      // interrupted 1s into probing.
+      char b[256];snprintf(b,sizeof b,"warn open slow %lldms past soft budget, continuing (bytesRead=%lld seekCount=%lld)",
         (long long)((av_gettime()-openT0)/1000),(long long)lavio.bytesRead,lavio.seekCount);out(b);
-      fatalTimeout=true; closeIc(); break; }
+      ictx.timedOut=false; ictx.deadlineUs=av_gettime()+openBudgetUs; }
     if(openErr<0){char eb[128];av_strerror(openErr,eb,sizeof eb);
       if(ictx.timedOut.load()&&gen==g_gen.load()&&!g_quit.load()){
-        // Timeout is fatal, not retryable: retrying would triple
-        // the wait (3x20s) before the user sees any error.
+        // Timeout (60s anti-wedge) is fatal, not retryable:
+        // retrying would triple the wait before any error.
         char b[256];snprintf(b,sizeof b,"error open timeout after %lldms (%d %s)",
           (long long)((av_gettime()-openT0)/1000),openErr,eb);out(b);
         fatalTimeout=true; closeIc(); break; }
@@ -921,12 +948,10 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
         (long long)((av_gettime()-findT0)/1000),findErr,ictx.timedOut.load()?1:0,
         lavioPb?(lavio.mmap?"mmap":"file"):"default",
         (long long)lavio.bytesRead,lavio.seekCount);out(b);}
-      if(findErr>=0&&ictx.timedOut.load()&&gen==g_gen.load()&&!g_quit.load()){
-        // Same hard deadline as open_input: success past the
-        // budget is a timeout, not a normal start.
-        char b[256];snprintf(b,sizeof b,"error open timeout after %lldms (find_stream_info succeeded past deadline, bytesRead=%lld seekCount=%lld)",
-          (long long)((av_gettime()-openT0)/1000),(long long)lavio.bytesRead,lavio.seekCount);out(b);
-        fatalTimeout=true; closeIc(); break; }
+      if(findErr>=0&&av_gettime()-openT0>softBudgetUs){
+        // Same rule as open_input: slow success plays, warn only.
+        char b[256];snprintf(b,sizeof b,"warn find_stream_info slow, total open %lldms past soft budget, continuing (bytesRead=%lld seekCount=%lld)",
+          (long long)((av_gettime()-openT0)/1000),(long long)lavio.bytesRead,lavio.seekCount);out(b); }
       if(findErr<0){
         bool to=ictx.timedOut.load();
         closeIc();

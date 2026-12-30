@@ -188,11 +188,14 @@ export function localFileError(stat: { isFile: boolean; size: number } | null): 
  * Controller watchdog: if the native kernel produces neither
  * "started" nor "error-final" within this window after load/seek,
  * surface a timeout error and interrupt the kernel. The native
- * open/find_stream_info deadline (20s local) should fire first;
- * this is the UI-level guarantee against a black screen with no
+ * open/find_stream_info anti-wedge deadline (60s local) should
+ * fire first; a slow-but-successful open plays (warn only), so
+ * this watchdog must sit AFTER 60s or it would kill a 20s cold
+ * open that was about to show a picture (user 2026-12-30
+ * 13:50). UI-level guarantee against a black screen with no
  * feedback (user 2026-12-30: 打不开的样子).
  */
-export const OPEN_WATCHDOG_MS = 25000;
+export const OPEN_WATCHDOG_MS = 65000;
 
 /**
  * Byte ranges to pre-read into the OS page cache while the kernel
