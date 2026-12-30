@@ -23,6 +23,7 @@ const api = {
   aspect: (mode: number) => ipcRenderer.invoke('player:aspect', mode),
   subtitle: (text: string) => ipcRenderer.invoke('player:subtitle', text),
   setFullscreen: (on: boolean) => ipcRenderer.invoke('win:fullscreen', on),
+  setModal: (open: boolean) => ipcRenderer.invoke('player:modal', open),
   openLogDir: () => ipcRenderer.invoke('app:openLogDir'),
   pathForFile: (file: File) => { try { return webUtils.getPathForFile(file); } catch { return ''; } },
   onState: (cb: (s: unknown) => void) => {

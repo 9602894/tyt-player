@@ -127,22 +127,39 @@ const mediaFilter = [
   { name: '播放列表', extensions: PLAYLIST_EXTS },
   { name: '所有文件', extensions: ['*'] },
 ];
-ipcMain.handle('dialog:openFiles', async () => {
-  if (!win) return [];
-  const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'], filters: mediaFilter });
+// System dialogs vs native picture: the picture is an owned
+// popup ABOVE the Electron window, so a file dialog opened while
+// playing rendered UNDER the video and could not be operated
+// (user 2026-12-30 15:53: 播放时点添加文件, 画面在弹出的界面前).
+// Every dialog runs inside controller.withModal (hide picture
+// before, restore after on cancel/Esc/choose/error alike), and
+// a re-entry guard stops repeat clicks stacking dialogs.
+let dialogOpen = false;
+async function runFileDialog<T>(fallback: T, fn: () => Promise<T>): Promise<T> {
+  if (!win || dialogOpen) return fallback;
+  dialogOpen = true;
+  try { return await controller.withModal(fn); }
+  finally { dialogOpen = false; }
+}
+ipcMain.handle('dialog:openFiles', () => runFileDialog<string[]>([], async () => {
+  const r = await dialog.showOpenDialog(win!, { properties: ['openFile', 'multiSelections'], filters: mediaFilter });
   return r.canceled ? [] : expandPaths(r.filePaths);
-});
-ipcMain.handle('dialog:openFolder', async () => {
-  if (!win) return [];
-  const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
+}));
+ipcMain.handle('dialog:openFolder', () => runFileDialog<string[]>([], async () => {
+  const r = await dialog.showOpenDialog(win!, { properties: ['openDirectory'] });
   return r.canceled ? [] : expandPaths(r.filePaths);
-});
-ipcMain.handle('dialog:openSubtitle', async () => {
-  if (!win) return '';
-  const r = await dialog.showOpenDialog(win, { properties: ['openFile'],
+}));
+ipcMain.handle('dialog:openSubtitle', () => runFileDialog('', async () => {
+  const r = await dialog.showOpenDialog(win!, { properties: ['openFile'],
     filters: [{ name: '字幕文件', extensions: ['srt'] }] });
   return r.canceled ? '' : (r.filePaths[0] || '');
-});
+}));
+// Renderer modals (打开网址 / 设置/关于) are fixed-position masks
+// over the stage, so the native picture covers them the same
+// way; the renderer reports open/close and the controller hides
+// /restores the picture. Playlist/history panel sits beside the
+// stage (outside the picture rect) and needs no hiding.
+ipcMain.handle('player:modal', (_e, open: boolean) => controller.setRendererModal(!!open));
 ipcMain.handle('fs:expand', (_e, paths: string[]) => expandPaths(Array.isArray(paths) ? paths : []));
 // 「保活」: remove playlist/history entries whose local file was
 // deleted or moved. Existence is checked here in the main
@@ -251,6 +268,33 @@ async function runSelfTest(): Promise<void> {
     if (!(s2 - s1 > 2.6)) throw new Error(`speed2x advance=${(s2 - s1).toFixed(2)}`);
     steps.push('speed:ok');
     await js(`window.__tyt.setSpeed(1)`);
+    // Modal vs native picture (user 2026-12-30 15:53): while
+    // playing, opening 打开网址 must hide the native picture
+    // popup (it sits above the renderer and covered dialogs),
+    // and cancelling must restore it. The system file dialog
+    // itself cannot be driven in CI; it shares the same gate
+    // (controller.withModal + dialog re-entry guard, unit/static
+    // locked), so this drives the renderer-modal path for real.
+    await js(`[...document.querySelectorAll('button')].find((b) => b.textContent === '打开网址')?.click()`);
+    await waitFor(`!!document.querySelector('.modal')`, 10000, 'modal-open');
+    {
+      const t0 = Date.now();
+      while (!controller.modalPictureState().hidForModal) {
+        if (Date.now() - t0 > 5000) throw new Error(`modal picture not hidden ${JSON.stringify(controller.modalPictureState())}`);
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      steps.push('modal-hide:ok');
+    }
+    await js(`[...document.querySelectorAll('.modal button')].find((b) => b.textContent === '取消')?.click()`);
+    await waitFor(`!document.querySelector('.modal')`, 10000, 'modal-close');
+    {
+      const t0 = Date.now();
+      while (controller.modalPictureState().open || controller.modalPictureState().hidForModal) {
+        if (Date.now() - t0 > 5000) throw new Error(`modal picture not restored ${JSON.stringify(controller.modalPictureState())}`);
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      steps.push('modal-restore:ok');
+    }
     // Screenshot with controls forced visible: pause (controls stay
     // shown while paused) + mousemove poke. capturePage cannot see
     // the native owned-popup picture (that area is black), so the

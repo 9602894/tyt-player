@@ -17,6 +17,7 @@ import { OPEN_WATCHDOG_MS, describePathForLog, extOf, isHttpUrl, isHlsUrl, isMed
   localFileError, parsePlaylistEntries, sniffStreamKind, warmRanges } from '../../shared/media';
 import { parseHlsWindow, hlsSeekSeq, hlsSeqBaseSec, hlsStartSeq, slideWindowAnchor, nativeEpochBase, tsRangeTotal, NO_SEEK, type LiveSeekState, type HlsWindow, type HlsWindowAnchor } from './liveSeek';
 import { PartScheduler, hlsDeliveryAction, hlsPrefetchAhead } from './relaySchedule';
+import { ModalPictureGate, type PictureAction } from '../../shared/modalGate';
 export interface PlayerRect { x: number; y: number; w: number; h: number }
 
 
@@ -87,6 +88,48 @@ export class PlayerController {
   private errorMsg = '';
   private audioOnly = false;
   private openWatchdog: NodeJS.Timeout | null = null;
+  // Modal gate: native picture popup sits ABOVE the Electron
+  // window and system dialogs, so opening 添加/打开文件 while
+  // playing put the video in front of the file dialog and it
+  // could not be operated (user 2026-12-30 15:53). Hide the
+  // picture for any modal, restore it when the last one closes.
+  // Playback itself is untouched: no auto-pause, sound continues.
+  private modalGate = new ModalPictureGate();
+  private canHidePicture(): boolean {
+    return !!this.addon && !!this.url && this.started && !this.audioOnly;
+  }
+  private canShowPicture(): boolean {
+    return this.canHidePicture() && !this.errorMsg && !this.endedFlag;
+  }
+  private applyPictureAction(action: PictureAction): void {
+    if (action === 'hide') {
+      try { this.addon?.hide(); } catch { /* ignore */ }
+      this.L('模态打开：隐藏画面（对话框不被画面盖住，播放继续）');
+    } else if (action === 'show') {
+      // Rect may have moved while hidden; force re-sync (bypass
+      // dedupe) so the picture comes back exactly on the stage.
+      this.lastRect = '';
+      this.syncNativeRect();
+      try { this.addon?.show(); } catch { /* ignore */ }
+      this.L('模态关闭：恢复画面');
+    }
+  }
+  // Wrap a system dialog: hide before it opens, restore in
+  // finally -- cancel, Esc, choose-file and dialog errors all
+  // restore, never a leftover hidden/black picture.
+  async withModal<T>(fn: () => Promise<T>): Promise<T> {
+    this.applyPictureAction(this.modalGate.beginDialog(this.canHidePicture()));
+    try { return await fn(); }
+    finally { this.applyPictureAction(this.modalGate.endDialog(this.canShowPicture())); }
+  }
+  // Renderer modals (打开网址 / 设置/关于) report open/close;
+  // every close path funnels through the same state change.
+  setRendererModal(open: boolean): void {
+    this.applyPictureAction(this.modalGate.setRendererModal(open, this.canHidePicture(), this.canShowPicture()));
+  }
+  modalPictureState(): { open: boolean; hidForModal: boolean } {
+    return { open: this.modalGate.isOpen, hidForModal: this.modalGate.hidForModal };
+  }
   private warmToken: { cancelled: boolean } | null = null;
   private preloadState: 'idle'|'running'|'done' = 'idle';
   private preloadPromise: Promise<void> | null = null;
@@ -348,7 +391,11 @@ export class PlayerController {
     if (!hwnd) throw new Error('无法取得播放器窗口句柄（内核无法嵌入）');
     // init (tsfn+window) took 1.2-2.1s sync on main EVERY channel
     // switch in user log. Once per hwnd is enough; rect/show reuse.
-    if (this.initedHwnd === hwnd) { if (hidden) this.addon.hide(); else this.addon.show(); return this.addon; }
+    if (this.initedHwnd === hwnd) {
+      if (hidden || this.modalGate.isOpen) { this.addon.hide(); if (this.modalGate.isOpen) this.modalGate.noteStartedDuringModal(); }
+      else this.addon.show();
+      return this.addon;
+    }
     const initT0 = Date.now();
     this.LSync(`插件 init 开始 hwnd=${hwnd} hidden=${hidden}`);
     try {
@@ -357,7 +404,14 @@ export class PlayerController {
         if (line.startsWith('started ')) { this.started = true; this.endedFlag = false; this.errorMsg = ''; this.clearOpenWatchdog();
           this.audioOnly = line.startsWith('started 0x0');
           // Audio-only: hide native black picture so renderer cover shows.
-          try { if (line.startsWith('started 0x0')) this.addon?.hide(); else this.addon?.show(); } catch { /* ignore */ }
+          // Modal open (file dialog / 打开网址 / 关于): started must
+          // not show the picture over the modal; restore is owed
+          // when the modal closes.
+          try {
+            if (line.startsWith('started 0x0')) this.addon?.hide();
+            else if (this.modalGate.isOpen) { this.modalGate.noteStartedDuringModal(); this.addon?.hide(); }
+            else this.addon?.show();
+          } catch { /* ignore */ }
           this.emit(); }
         if (line.startsWith('ended ')) { this.endedFlag = true; this.started = false; this.paused = false; this.clearOpenWatchdog(); this.emit(); }
         if (line.startsWith('error-final ')) { this.errorMsg = line.slice('error-final '.length); this.started = false; this.clearOpenWatchdog();
@@ -1092,7 +1146,7 @@ export class PlayerController {
       this.L(`seek hls target=${targetSec.toFixed(1)}s seq=${seq} base=${baseSec.toFixed(1)}s window=${win.windowDur.toFixed(1)}s`);
       const relayUrl = await this.startRelay(this.url, 'hls', { seq, baseSec });
       this.addon.mute(false);
-      this.addon.load(relayUrl, profile, 0, '', true); this.armOpenWatchdog(this.url);
+      this.addon.load(relayUrl, profile, 0, '', !this.modalGate.isOpen); this.armOpenWatchdog(this.url);
       this.setSeek({ position: baseSec, duration: win.windowDur });
       return { ok: true };
     }
@@ -1102,7 +1156,7 @@ export class PlayerController {
       this.L(`seek ts-bytes target=${targetSec.toFixed(1)}% byte=${rangeStart}/${this.tsTotalBytes}`);
       const relayUrl = await this.startRelay(this.url, 'ts', { rangeStart });
       this.addon.mute(false);
-      this.addon.load(relayUrl, profile, 0, '', true); this.armOpenWatchdog(this.url);
+      this.addon.load(relayUrl, profile, 0, '', !this.modalGate.isOpen); this.armOpenWatchdog(this.url);
       this.setSeek({ position: targetSec });
       return { ok: true };
     }
@@ -1127,6 +1181,7 @@ export class PlayerController {
   park(): void {
     this.clearOpenWatchdog();
     this.cancelWarm();
+    this.modalGate.reset(); // stop hides the picture itself; no modal restore owed
     // Stop threads synchronously (mute+interrupt+join+WASAPI reset in
     // native), keep addon/window for reuse. No sound can remain.
     this.stopRelay();
@@ -1161,6 +1216,7 @@ export class PlayerController {
   stop(): void {
     this.clearOpenWatchdog();
     this.cancelWarm();
+    this.modalGate.reset(); // stop hides the picture itself; no modal restore owed
     // Close live: synchronously stop native threads + hide window.
     this.stopRelay();
     try { this.addon?.mute(true); this.addon?.stop(); } catch { /* ignore */ }
@@ -1170,6 +1226,7 @@ export class PlayerController {
   dispose(): void {
     this.clearOpenWatchdog();
     this.cancelWarm();
+    this.modalGate.reset(); // stop hides the picture itself; no modal restore owed
     // App quit: native dispose joins all threads, releases WASAPI,
     // destroys child window. Kernel is in-process, so nothing can
     // survive the app still playing sound.

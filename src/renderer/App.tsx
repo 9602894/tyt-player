@@ -301,10 +301,21 @@ export default function App() {
     addAndPlay(expanded);
   };
 
+  // Renderer modals （打开网址/设置/关于） sit over the stage, so
+  // the native picture popup would cover them while playing
+  // (user 2026-12-30 15:53). Report open/close to the main
+  // process, which hides/restores the picture; every close path
+  // (mask click, cancel, Enter, close button) changes the same
+  // state, so the effect below always restores. Click handlers
+  // additionally pre-hide before showing the modal so there is
+  // not even a one-frame covered flash.
+  useEffect(() => { void window.tyt.setModal(urlOpen || !!about); }, [urlOpen, about]);
+  const openUrlModal = async () => { await window.tyt.setModal(true); setUrlOpen(true); };
   const openAbout = async () => {
     const a = await window.tyt.about() as Record<string, string>;
     const p = await window.tyt.proxyView() as { mode: string; url: string; pacUrl: string };
     setProxyInfo(p.mode === 'system' ? `自动跟随系统代理 ${p.url || `(PAC ${p.pacUrl})`}` : '直连（系统代理未开）');
+    await window.tyt.setModal(true);
     setAbout(a);
   };
 
@@ -337,7 +348,7 @@ export default function App() {
           <div className="top-actions">
             <button onClick={async () => addAndPlay(await window.tyt.openFiles() as string[])}>打开文件</button>
             <button onClick={async () => addAndPlay(await window.tyt.openFolder() as string[])}>打开文件夹</button>
-            <button onClick={() => setUrlOpen(true)}>打开网址</button>
+            <button onClick={() => void openUrlModal()}>打开网址</button>
             <button onClick={() => void openAbout()}>设置 / 关于</button>
           </div>
         </header>

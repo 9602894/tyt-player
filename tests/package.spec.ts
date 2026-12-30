@@ -189,6 +189,34 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(main).toContain('saveStore({ playlist: pl.kept, history: hi.kept })');
     expect(preload).toContain("ipcRenderer.invoke('fs:pruneDead', payload)");
   });
+  it('modal dialogs not covered by native picture (user 15:53 添加文件被画面挡住)', () => {
+    const main = read('src/main/index.ts');
+    const ctl = read('src/main/player/PlayerController.ts');
+    const app = read('src/renderer/App.tsx');
+    const preload = read('src/main/preload.ts');
+    // All three system dialogs go through the re-entry guard +
+    // withModal gate (hide before, restore in finally); no raw
+    // showOpenDialog outside runFileDialog.
+    expect(main).toContain('let dialogOpen = false;');
+    expect(main).toContain('if (!win || dialogOpen) return fallback;');
+    expect(main).toContain('return await controller.withModal(fn);');
+    expect((main.match(/runFileDialog/g) || []).length).toBeGreaterThanOrEqual(4);
+    expect((main.match(/dialog\.showOpenDialog/g) || []).length).toBe(3);
+    // Renderer modals report open/close; click handlers pre-hide.
+    expect(main).toContain("ipcMain.handle('player:modal'");
+    expect(preload).toContain("ipcRenderer.invoke('player:modal', open)");
+    expect(app).toContain('void window.tyt.setModal(urlOpen || !!about)');
+    expect(app).toContain('await window.tyt.setModal(true); setUrlOpen(true);');
+    // Started/seek during a modal must not re-show the picture;
+    // restore re-syncs rect. Playback is not auto-paused.
+    expect(ctl).toContain('else if (this.modalGate.isOpen) { this.modalGate.noteStartedDuringModal(); this.addon?.hide(); }');
+    expect(ctl).toContain("this.addon.load(relayUrl, profile, 0, '', !this.modalGate.isOpen);");
+    expect(ctl).toContain('finally { this.applyPictureAction(this.modalGate.endDialog(this.canShowPicture())); }');
+    expect(ctl).not.toContain('withModal<T>(fn: () => Promise<T>): Promise<T> {\n    this.setPaused');
+    // CI app-host drives 打开网址 modal hide/restore for real.
+    expect(main).toContain("'modal-hide:ok'");
+    expect(main).toContain("'modal-restore:ok'");
+  });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');
     expect(read('src/renderer/App.tsx')).toContain('不是官方 ijkplayer');
