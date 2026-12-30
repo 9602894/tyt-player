@@ -7,7 +7,7 @@ import { progressRatio, removeHistory, resumePosition, upsertHistory, type Histo
 import { cueAt, parseSrt, type Cue } from '../shared/srt';
 import { ASPECTS, SPEEDS, clampPos, formatTime, ratioOf } from '../shared/progress';
 
-interface PState { started: boolean; ended: boolean; error: string; url: string; audioOnly?: boolean;
+interface PState { started: boolean; ended: boolean; error: string; url: string; audioOnly?: boolean; loading?: boolean;
   position: number; duration: number; seekable: boolean; live: boolean; buffered: number; paused: boolean }
 interface Prefs { volume: number; muted: boolean; speed: number; aspect: number; subtitleOn: boolean; playlistOpen: boolean }
 const EMPTY_STATE: PState = { started: false, ended: false, error: '', url: '', position: 0,
@@ -32,6 +32,7 @@ export default function App() {
   const [subtitleName, setSubtitleName] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const [seekDrag, setSeekDrag] = useState<number | null>(null);
+  const [loadElapsed, setLoadElapsed] = useState(0);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const hideTimer = useRef<number | null>(null);
@@ -118,6 +119,9 @@ export default function App() {
 
   const togglePause = useCallback(() => {
     if (!stateRef.current.current) return;
+    // Still opening: pause must not latch before first frame
+    // (controller also ignores it); loading UI stays truthful.
+    if (!stateRef.current.st.started) return;
     void window.tyt.pause(!stateRef.current.st.paused);
     setSt((s) => ({ ...s, paused: !s.paused }));
   }, []);
@@ -163,6 +167,16 @@ export default function App() {
     else { setCurrent(''); void window.tyt.stop(); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [st.ended]);
+
+  // Loading elapsed ticker: a slow open (big file / slow disk /
+  // incomplete download) must show progress, not a silent black
+  // screen (user 2026-12-30: 打不开的样子).
+  useEffect(() => {
+    if (!current || st.started || st.error) { setLoadElapsed(0); return; }
+    const t0 = Date.now(); setLoadElapsed(0);
+    const t = window.setInterval(() => setLoadElapsed(Math.floor((Date.now() - t0) / 1000)), 500);
+    return () => window.clearInterval(t);
+  }, [current, st.started, st.error]);
 
   // smooth display position + subtitle cue + periodic history save
   useEffect(() => {
@@ -339,13 +353,22 @@ export default function App() {
                 )}
               </div>
             )}
-            {playing && !st.started && !st.error && <div className="loading">正在打开…</div>}
+            {playing && !st.started && !st.error && (
+              <div className="loading">
+                <div>正在打开…{loadElapsed > 0 ? ' 已等待 ' + loadElapsed + ' 秒' : ''}</div>
+                <div className="loading-name" title={current}>{displayName(current)}</div>
+                {loadElapsed >= 8 && <div className="hint">文件较大或磁盘较慢时需要多等一会；超过 25 秒无画面会自动报错</div>}
+              </div>
+            )}
             {playing && (isAudioPath(current) || st.audioOnly) && st.started && (
               <div className="audio-cover"><div className="empty-icon">♪</div><div>{displayName(current)}</div></div>
             )}
             {st.error && (
               <div className="error-box">播放失败：{st.error}
-                <button className="primary" onClick={() => void play(current, { resume: false })}>重试</button>
+                <div className="error-actions">
+                  <button className="primary" onClick={() => void play(current, { resume: false })}>重试</button>
+                  <button onClick={async () => addAndPlay(await window.tyt.openFiles() as string[])}>打开其他文件</button>
+                </div>
               </div>
             )}
           </div>

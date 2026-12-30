@@ -12,8 +12,8 @@ import { isAbsolute, join } from 'node:path';
 import { net, type BrowserWindow } from 'electron';
 import { logsDir, resourcesDir, hwndOf } from '../util/paths';
 import { proxyFor } from '../net/proxy';
-import { extOf, isHttpUrl, isHlsUrl, isMediaPath, isNetworkUrl, isPlaylistPath, isTsUrl,
-  parsePlaylistEntries, sniffStreamKind } from '../../shared/media';
+import { OPEN_WATCHDOG_MS, describePathForLog, extOf, isHttpUrl, isHlsUrl, isMediaPath, isNetworkUrl, isPlaylistPath, isTsUrl,
+  localFileError, parsePlaylistEntries, sniffStreamKind } from '../../shared/media';
 import { parseHlsWindow, hlsSeekSeq, hlsSeqBaseSec, hlsStartSeq, slideWindowAnchor, nativeEpochBase, tsRangeTotal, NO_SEEK, type LiveSeekState, type HlsWindow, type HlsWindowAnchor } from './liveSeek';
 import { PartScheduler, hlsDeliveryAction, hlsPrefetchAhead } from './relaySchedule';
 export interface PlayerRect { x: number; y: number; w: number; h: number }
@@ -53,7 +53,7 @@ interface RelaySession {
 
 interface LibavAddon {
   init(parentHwnd: number, hidden: boolean, cb: (line: string) => void): void;
-  load(url: string, profile?: string, seekSec?: number, proxy?: string): void;
+  load(url: string, profile?: string, seekSec?: number, proxy?: string, keepVisible?: boolean): void;
   seek?(sec: number): boolean;
   position?(): { position: number; duration: number; seekable: boolean };
   rect(x: number, y: number, w: number, h: number): void;
@@ -64,6 +64,7 @@ interface LibavAddon {
 }
 export interface PlayerState {
   started: boolean; ended: boolean; error: string; url: string; audioOnly: boolean;
+  loading: boolean;
   position: number; duration: number; seekable: boolean; live: boolean;
   buffered: number; paused: boolean;
 }
@@ -84,6 +85,7 @@ export class PlayerController {
   private endedFlag = false;
   private errorMsg = '';
   private audioOnly = false;
+  private openWatchdog: NodeJS.Timeout | null = null;
   private preloadState: 'idle'|'running'|'done' = 'idle';
   private preloadPromise: Promise<void> | null = null;
   private preloadResolve: (() => void) | null = null;
@@ -154,11 +156,34 @@ export class PlayerController {
   }
   state(): PlayerState {
     return { started: this.started, ended: this.endedFlag, error: this.errorMsg, url: this.url, audioOnly: this.audioOnly,
+      loading: !!this.url && !this.started && !this.errorMsg && !this.endedFlag,
       position: this.seekState.position, duration: this.seekState.duration,
       seekable: this.seekState.seekable, live: this.seekState.live,
       buffered: this.buffered, paused: this.paused };
   }
   private emit(): void { try { this.win?.webContents.send('player:state', this.state()); } catch { /* ignore */ } }
+  // Open watchdog: native open/find_stream_info has its own 20s
+  // interrupt deadline, but if the kernel ever wedges somewhere the
+  // interrupt callback cannot reach (blocked disk read, driver),
+  // the UI must still get an error instead of a black screen with
+  // no feedback (user log 2026-12-30 13:18: step open, then
+  // silence; pause ack with no player thread). Armed on every
+  // load/seek, cleared on started/error/ended/stop.
+  private armOpenWatchdog(target: string): void {
+    this.clearOpenWatchdog();
+    this.openWatchdog = setTimeout(() => {
+      this.openWatchdog = null;
+      if (this.url !== target || this.started || this.errorMsg || this.endedFlag) return;
+      this.errorMsg = `打开超时（${Math.round(OPEN_WATCHDOG_MS / 1000)} 秒无画面）：文件可能未下载完整、被其他程序占用，或磁盘太慢。可重试，或换一个文件`;
+      this.L(`打开看门狗触发：${OPEN_WATCHDOG_MS}ms 无 started/error，中断内核 ${describePathForLog(target)}`);
+      try { this.addon?.hide(); this.addon?.stop(); } catch { /* ignore */ }
+      this.emit();
+    }, OPEN_WATCHDOG_MS);
+    if (typeof this.openWatchdog.unref === 'function') this.openWatchdog.unref();
+  }
+  private clearOpenWatchdog(): void {
+    if (this.openWatchdog) { clearTimeout(this.openWatchdog); this.openWatchdog = null; }
+  }
   private setSeek(patch: Partial<LiveSeekState>): void {
     this.seekState = { ...this.seekState, ...patch };
     // Bar value must stay inside [0, duration]: an unnormalized
@@ -283,13 +308,18 @@ export class PlayerController {
     try {
       this.addon.init(hwnd, hidden, (line) => {
         this.L(line);
-        if (line.startsWith('started ')) { this.started = true; this.endedFlag = false; this.errorMsg = '';
+        if (line.startsWith('started ')) { this.started = true; this.endedFlag = false; this.errorMsg = ''; this.clearOpenWatchdog();
           this.audioOnly = line.startsWith('started 0x0');
           // Audio-only: hide native black picture so renderer cover shows.
           try { if (line.startsWith('started 0x0')) this.addon?.hide(); else this.addon?.show(); } catch { /* ignore */ }
           this.emit(); }
-        if (line.startsWith('ended ')) { this.endedFlag = true; this.started = false; this.paused = false; this.emit(); }
-        if (line.startsWith('error-final ')) { this.errorMsg = line.slice('error-final '.length); this.started = false; this.emit(); }
+        if (line.startsWith('ended ')) { this.endedFlag = true; this.started = false; this.paused = false; this.clearOpenWatchdog(); this.emit(); }
+        if (line.startsWith('error-final ')) { this.errorMsg = line.slice('error-final '.length); this.started = false; this.clearOpenWatchdog();
+          // Native picture popup sits ABOVE the renderer: hide it or
+          // the error box (and its retry button) stays covered by a
+          // black rectangle -- exactly the user's 打不开 screen.
+          try { this.addon?.hide(); } catch { /* ignore */ }
+          this.emit(); }
         if (line.startsWith('error stream ended') && this.relaySession?.vodEnded) {
           this.endedFlag = true; this.started = false; this.paused = false;
           try { this.addon?.stop(); } catch { /* ignore */ }
@@ -354,7 +384,11 @@ export class PlayerController {
       win.webContents.once('destroyed', () => { if (this.win === win && this.url) { this.L('渲染进程销毁，主进程停内核'); this.stop(); } });
     }
     const startT0 = Date.now();
-    this.L(`load rect=${rect.x},${rect.y} ${rect.w}x${rect.h} → ${target.replace(/live\/[^/]+\/[^/]+\//, 'live/***/***/').slice(0, 80)}`);
+    this.clearOpenWatchdog();
+    // describePathForLog keeps the extension + length; the old
+    // 80-char slice cut long CJK filenames at the extension, hiding
+    // what format was opening. Full path still goes to native.
+    this.L(`load rect=${rect.x},${rect.y} ${rect.w}x${rect.h} → ${describePathForLog(target.replace(/live\/[^/]+\/[^/]+\//, 'live/***/***/'))}`);
     // TS sources throttle libavformat's HTTP stack to 17-52KB/s
     // (user live.log 4cca863: readKBps=17-28, fps 0-5, black) while
     // the same source pulls 250KB/s+ through Chromium (html5).
@@ -374,6 +408,24 @@ export class PlayerController {
     target = await this.resolvePlaylistTarget(target);
     if (this.url !== requestedTarget) return { session: this.session }; // superseded
     this.url = target;
+    // Local pre-flight: missing/empty/directory fails fast with a
+    // clear UI error instead of entering the native kernel, where
+    // a locked/incomplete download can sit in avformat_open_input
+    // with no feedback. Stat is metadata only (no content read),
+    // so it does not slow normal opens; size goes to the log so a
+    // truncated download is visible in diagnostics.
+    if (!isNetworkUrl(target)) {
+      let st: { isFile: boolean; size: number } | null = null;
+      try { const s = statSync(target); st = { isFile: s.isFile(), size: s.size }; } catch { st = null; }
+      const fileErr = localFileError(st);
+      this.L(`本地文件预检 size=${st ? st.size : -1} ext=${extOf(target) || 'none'} chars=${target.length}${fileErr ? ` 错误=${fileErr}` : ''}`);
+      if (fileErr) {
+        this.errorMsg = fileErr; this.started = false;
+        try { this.addon?.hide(); } catch { /* ignore */ }
+        this.emit();
+        return { session: this.session };
+      }
+    }
     let playTarget = target;
     let relayPromise: Promise<string> | null = null;
     // Local files: direct libav open (fastest start, no relay),
@@ -431,7 +483,12 @@ export class PlayerController {
     // prefetch then overlaps plugin load instead of starting after.
     if (relayPromise && !this.addon) await new Promise((r) => setImmediate(r));
     const ensureT0 = Date.now();
-    const addon = this.ensure(win, false);
+    // Hidden until "started": the native picture is an owned popup
+    // ABOVE the renderer, so showing it at load covers the
+    // 正在打开 loading UI (and any error box) with a black
+    // rectangle for the whole open -- user 2026-12-30 打不开.
+    // The started callback shows it (audio-only keeps it hidden).
+    const addon = this.ensure(win, true);
     const ensureMs = Date.now() - ensureT0;
     addon.rect(rect.x, rect.y, rect.w, rect.h);
     this.lastRect = `${rect.x},${rect.y},${rect.w},${rect.h}`;
@@ -448,6 +505,7 @@ export class PlayerController {
     const proxy = isHttpUrl(target) && !relayPromise ? proxyFor(target) : '';
     this.L(`内核=ijkplayer profile=${this.profile} seek=${seekSec} proxy=${proxy ? 'system' : 'direct'}`);
     addon.load(playTarget, this.profile, relayPromise ? 0 : seekSec, proxy); // native thread; returns immediately
+    this.armOpenWatchdog(target);
     this.emit();
     return { session: this.session };
   }
@@ -492,7 +550,7 @@ export class PlayerController {
       const resolved = isNetworkUrl(first) || isAbsolute(first) ? first
         : isHttpUrl(target) ? new URL(first, target).href
         : join(target.replace(/[\\/][^\\/]*$/, ''), first);
-      this.L(`播放列表 ${extOf(target)} 解析到条目: ${resolved.slice(0, 80)}`);
+      this.L(`播放列表 ${extOf(target)} 解析到条目: ${describePathForLog(resolved)}`);
       return this.resolvePlaylistTarget(resolved, depth + 1);
     } catch (e) {
       this.L(`播放列表解析失败，按原地址尝试: ${e instanceof Error ? e.message : e}`);
@@ -984,7 +1042,7 @@ export class PlayerController {
       this.L(`seek hls target=${targetSec.toFixed(1)}s seq=${seq} base=${baseSec.toFixed(1)}s window=${win.windowDur.toFixed(1)}s`);
       const relayUrl = await this.startRelay(this.url, 'hls', { seq, baseSec });
       this.addon.mute(false);
-      this.addon.load(relayUrl, profile);
+      this.addon.load(relayUrl, profile, 0, '', true); this.armOpenWatchdog(this.url);
       this.setSeek({ position: baseSec, duration: win.windowDur });
       return { ok: true };
     }
@@ -994,14 +1052,14 @@ export class PlayerController {
       this.L(`seek ts-bytes target=${targetSec.toFixed(1)}% byte=${rangeStart}/${this.tsTotalBytes}`);
       const relayUrl = await this.startRelay(this.url, 'ts', { rangeStart });
       this.addon.mute(false);
-      this.addon.load(relayUrl, profile);
+      this.addon.load(relayUrl, profile, 0, '', true); this.armOpenWatchdog(this.url);
       this.setSeek({ position: targetSec });
       return { ok: true };
     }
     if (st.kind === 'direct') {
       this.L(`seek direct target=${targetSec.toFixed(1)}s`);
       const ok = this.addon.seek ? this.addon.seek(targetSec) : false;
-      if (ok) this.setSeek({ position: targetSec });
+      if (ok) { this.armOpenWatchdog(this.url); this.setSeek({ position: targetSec }); }
       return { ok };
     }
     return { ok: false };
@@ -1017,6 +1075,7 @@ export class PlayerController {
     this.L('预热完成（隐藏待命，程序内）');
   }
   park(): void {
+    this.clearOpenWatchdog();
     // Stop threads synchronously (mute+interrupt+join+WASAPI reset in
     // native), keep addon/window for reuse. No sound can remain.
     this.stopRelay();
@@ -1027,6 +1086,11 @@ export class PlayerController {
   setMuted(muted: boolean): void { try { this.addon?.mute(muted); } catch { /* ignore */ } }
   setVolume(v: number): void { try { this.addon?.volume?.(Math.max(0, Math.min(1, v))); } catch { /* ignore */ } }
   setPaused(paused: boolean): void {
+    // Pause before "started" (still opening) must not latch: the
+    // user log shows pause acked with no player thread, then the
+    // state said paused while nothing had ever played. Ignore it;
+    // loading UI stays truthful and playback starts unpaused.
+    if (!this.started) { this.L('暂停忽略（尚未开始播放，正在打开）'); return; }
     this.paused = paused;
     try { this.addon?.pause?.(paused); } catch { /* ignore */ }
     this.L(paused ? '暂停' : '继续播放'); this.emit();
@@ -1044,6 +1108,7 @@ export class PlayerController {
     try { this.addon?.rect(rect.x, rect.y, rect.w, rect.h); } catch { /* ignore */ }
   }
   stop(): void {
+    this.clearOpenWatchdog();
     // Close live: synchronously stop native threads + hide window.
     this.stopRelay();
     try { this.addon?.mute(true); this.addon?.stop(); } catch { /* ignore */ }
@@ -1051,6 +1116,7 @@ export class PlayerController {
     this.L('停止播放（内核线程已同步停止）');
   }
   dispose(): void {
+    this.clearOpenWatchdog();
     // App quit: native dispose joins all threads, releases WASAPI,
     // destroys child window. Kernel is in-process, so nothing can
     // survive the app still playing sound.

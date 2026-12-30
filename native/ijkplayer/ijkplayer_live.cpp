@@ -24,6 +24,7 @@
 #include <dxgi1_2.h>
 #include <audioclient.h>
 #include <cstdio>
+#include <cctype>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -142,6 +143,17 @@ static void placeWindow(bool sync=false){
   RECT rr;{std::lock_guard<std::mutex>lk(g_mtx);rr=g_rect;}
   POINT pt={rr.left,rr.top};
   if(g_parent&&IsWindow(g_parent))ClientToScreen(g_parent,&pt);
+  // Hidden means hidden: while a file is still opening (or audio-
+  // only / error), the black picture popup must not cover the
+  // renderer's loading/error UI underneath it. The old code
+  // SWP_SHOWWINDOWed unconditionally, so a slow open was a silent
+  // black screen (user 2026-12-30: 打不开的样子). Position/size
+  // still track so show-on-started lands correctly.
+  if(g_hidden.load()){
+    SetWindowPos(g_hwnd,HWND_TOP,pt.x,pt.y,rr.right>0?rr.right:640,rr.bottom>0?rr.bottom:360,
+      SWP_NOACTIVATE|SWP_HIDEWINDOW|(sync?0:SWP_ASYNCWINDOWPOS));
+    drawSubtitle(); return;
+  }
   if(sync)ShowWindow(g_hwnd,SW_SHOWNOACTIVATE);
   SetWindowPos(g_hwnd,HWND_TOP,pt.x,pt.y,rr.right>0?rr.right:640,rr.bottom>0?rr.bottom:360,
     SWP_NOACTIVATE|SWP_SHOWWINDOW|(sync?0:SWP_ASYNCWINDOWPOS));
@@ -585,17 +597,37 @@ static bool renderFrame(AVFrame* fr,bool vsync){
 // ---- Playback: one generation = one channel. Reconnects in place
 // on stream end / open failure (relay upstream may splice; the
 // demux continuity rule absorbs the timestamp jump).
+// Open-phase interrupt context: generation/quit plus a hard
+// deadline for avformat_open_input + avformat_find_stream_info.
+// Without it a locked/incomplete download or a wedged disk read
+// sits in open forever with no error (user log 2026-12-30 13:18:
+// "step open" then silence for 9s+, no started/error). The
+// deadline is cleared once stream info is in, so normal playback
+// reads are never interrupted by it. Stack-allocated per attempt;
+// ic (which copies callback+opaque into its AVIOContext) is always
+// closed/freed before the attempt scope ends.
+struct OpenInterruptCtx{
+  int gen=0;
+  std::atomic<long long> deadlineUs{0};
+  std::atomic<bool> timedOut{false};
+};
 static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
   nlog("ijkPlayerRun begin");
   bool isLocal=url.find("://")==std::string::npos||url.rfind("file:",0)==0;
   int maxRetries=isLocal?3:20;
   int retries=0; bool bigProbe=false; bool ended=false;
+  bool fatalTimeout=false;
   while(gen==g_gen.load()&&!g_quit.load()&&retries<maxRetries){
     AVFormatContext* ic=avformat_alloc_context();
     if(!ic){Sleep(300);retries++;continue;}
+    OpenInterruptCtx ictx; ictx.gen=gen;
     ic->interrupt_callback.callback=[](void*op)->int{
-      int g=(int)(intptr_t)op; return (g!=g_gen.load()||g_quit.load())?1:0;};
-    ic->interrupt_callback.opaque=(void*)(intptr_t)gen;
+      auto* c=(OpenInterruptCtx*)op;
+      if(c->gen!=g_gen.load()||g_quit.load())return 1;
+      long long dl=c->deadlineUs.load();
+      if(dl>0&&av_gettime()>dl){c->timedOut=true;return 1;}
+      return 0;};
+    ic->interrupt_callback.opaque=&ictx;
     AVDictionary* opt=nullptr;
     // Browser-shaped request: the TS source throttled a plain Lavf
     // UA to 26-52KB/s while browsers pull 250KB/s+. Fast switch
@@ -645,15 +677,42 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
         if(!px.empty())av_dict_set(&opt,"http_proxy",px.c_str(),0); }
     }
     av_dict_set(&opt,"fflags","+nobuffer+genpts+discardcorrupt",0);
-    out("step open");
+    // Segment log: extension + byte length survive even for long
+    // CJK filenames (the controller log truncates the middle).
+    // Path arrives as full UTF-8 (napi_get_value_string_utf8) and
+    // libav's file protocol converts UTF-8 -> wide on Windows, so
+    // long Chinese/Japanese names are not mangled or truncated
+    // here; logging ext/bytes lets the next user log prove it.
+    { std::string ext="none"; auto slash=url.find_last_of("/\\");
+      auto dot=url.find_last_of('.');
+      if(dot!=std::string::npos&&(slash==std::string::npos||dot>slash)&&url.size()-dot<=10)
+        ext=url.substr(dot+1);
+      for(char&ch:ext)if(!isalnum((unsigned char)ch)&&ch!='+'&&ch!='-')ch='_';
+      char b[192];snprintf(b,sizeof b,"step open ext=%s pathBytes=%zu local=%d relay=%d attempt=%d",
+        ext.c_str(),url.size(),isLocal?1:0,isRelay?1:0,retries);out(b); }
     auto openT0=av_gettime();
+    // Open+find deadline: generous for a slow disk / moov-at-tail
+    // big file, finite so the UI always gets an answer. Local and
+    // relay 20s, direct network 15s (rw_timeout already bounds
+    // individual reads there). Controller watchdog (25s) is the
+    // second line if IO blocks where the callback cannot run.
+    long long openBudgetUs=(isLocal||isRelay?20:15)*1000000LL;
+    ictx.deadlineUs=openT0+openBudgetUs;
     // Relay stream is always MPEG-TS (HLS relay concatenates TS
     // segments): naming the demuxer skips format probing entirely.
     // Direct/local sources pass nullptr and probe by content.
     const AVInputFormat* fmt=isRelay?av_find_input_format("mpegts"):nullptr;
     int openErr=avformat_open_input(&ic,url.c_str(),fmt,&opt);
     av_dict_free(&opt);
+    {char b[192];snprintf(b,sizeof b,"step open_input done openMs=%lld err=%d timeout=%d",
+      (long long)((av_gettime()-openT0)/1000),openErr,ictx.timedOut.load()?1:0);out(b);}
     if(openErr<0){char eb[128];av_strerror(openErr,eb,sizeof eb);
+      if(ictx.timedOut.load()&&gen==g_gen.load()&&!g_quit.load()){
+        // Timeout is fatal, not retryable: retrying would triple
+        // the wait (3x20s) before the user sees any error.
+        char b[256];snprintf(b,sizeof b,"error open timeout after %lldms (%d %s)",
+          (long long)((av_gettime()-openT0)/1000),openErr,eb);out(b);
+        fatalTimeout=true; break; }
       char b[256];snprintf(b,sizeof b,"error open failed (%d %s), retry",openErr,eb);out(b);
       Sleep(100);retries++;continue;}
     int vi=av_find_best_stream(ic,AVMEDIA_TYPE_VIDEO,-1,-1,nullptr,0);
@@ -702,10 +761,21 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
         (long long)((av_gettime()-openT0)/1000),headerDurSec());out(b);
     }else{
       out("step find_stream_info"); didFindInfo=true;
-      if(avformat_find_stream_info(ic,nullptr)<0){avformat_close_input(&ic);Sleep(100);retries++;continue;}
+      auto findT0=av_gettime();
+      int findErr=avformat_find_stream_info(ic,nullptr);
+      {char b[192];snprintf(b,sizeof b,"step find_stream_info done findMs=%lld err=%d timeout=%d",
+        (long long)((av_gettime()-findT0)/1000),findErr,ictx.timedOut.load()?1:0);out(b);}
+      if(findErr<0){
+        bool to=ictx.timedOut.load();
+        avformat_close_input(&ic);
+        if(to&&gen==g_gen.load()&&!g_quit.load()){fatalTimeout=true;break;}
+        Sleep(100);retries++;continue;}
       vi=av_find_best_stream(ic,AVMEDIA_TYPE_VIDEO,-1,-1,nullptr,0);
       ai=av_find_best_stream(ic,AVMEDIA_TYPE_AUDIO,-1,vi,nullptr,0);
     }
+    // Stream info is in: the open deadline must never interrupt
+    // normal playback reads (demux loop uses the same ic).
+    ictx.deadlineUs=0;
     if(vi<0&&ai<0){avformat_close_input(&ic);out("error no audio/video stream");Sleep(300);retries++;continue;}
     // No audio after a real find_stream_info = genuinely silent
     // file (accept); only escalate probe when info was skipped.
@@ -1095,8 +1165,11 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     }
   }
   if(gen==g_gen.load()&&!g_quit.load()&&!ended)
-    out(isLocal?"error-final 无法打开或播放这个文件（格式不支持或文件已损坏）"
-               :"error-final 网络流多次重试后仍无法播放");
+    out(fatalTimeout
+        ?(isLocal?"error-final 打开文件超时：文件可能未下载完整、被其他程序占用，或磁盘太慢。可重试，或等下载完成再播"
+                 :"error-final 打开网络视频超时：网络太慢或源无响应，可重试")
+        :(isLocal?"error-final 无法打开或播放这个文件（格式不支持或文件已损坏）"
+                 :"error-final 网络流多次重试后仍无法播放"));
 }
 
 // ---- N-API surface. Window created on the Electron main thread
@@ -1164,13 +1237,18 @@ static napi_value jsInitImpl(napi_env env,napi_callback_info info){ nlog("jsInit
   napi_value r; napi_get_undefined(env,&r); return r;
 }
 static napi_value jsLoadImpl(napi_env env,napi_callback_info info){ nlog("jsLoad begin");
-  size_t argc=4; napi_value argv[4]; napi_get_cb_info(env,info,&argc,argv,nullptr,nullptr);
+  size_t argc=5; napi_value argv[5]; napi_get_cb_info(env,info,&argc,argv,nullptr,nullptr);
   if(argc<1){napi_throw_error(env,nullptr,"load(url) requires 1 arg");return nullptr;}
   std::string url;
   if(!getStr(env,argv[0],url)||url.empty()){napi_throw_error(env,nullptr,"load url invalid");return nullptr;}
   std::string prof; if(argc>=2)getStr(env,argv[1],prof);
   double seekSec=0; if(argc>=3)seekSec=getNum(env,argv[2]);
   std::string proxy; if(argc>=4)getStr(env,argv[3],proxy);
+  // keepVisible: relay seek reopen keeps the last picture up
+  // instead of flashing the loading UI; a fresh file load hides
+  // the black popup until "started" so the renderer's
+  // 正在打开/错误 UI is actually visible during a slow open.
+  bool keepVisible=false; if(argc>=5)napi_get_value_bool(env,argv[4],&keepVisible);
   {std::lock_guard<std::mutex>lk(g_curMtx); g_curUrl=url; g_curProfile=prof;}
   {std::lock_guard<std::mutex>lk(g_proxyMtx); g_proxyUrl=proxy;}
   g_profile=(prof.find("-hls")!=std::string::npos?2:0);
@@ -1183,7 +1261,7 @@ static napi_value jsLoadImpl(napi_env env,napi_callback_info info){ nlog("jsLoad
   // main thread froze the UI on every channel switch. Loader does
   // not join the player (that held g_loadMtx for all playback and
   // stop queued behind it forever, leaving residual sound).
-  g_muted=true; g_hidden=false; int gen=++g_gen;
+  g_muted=true; g_hidden=!keepVisible; int gen=++g_gen;
   std::thread([gen,url,seekSec]{ std::lock_guard<std::mutex>lk(g_loadMtx);
     auto stopT0=av_gettime(); stopPlayer(false);
     {char b[96];snprintf(b,sizeof b,"step stop-old done stopMs=%lld",(long long)((av_gettime()-stopT0)/1000));out(b);}
@@ -1192,6 +1270,8 @@ static napi_value jsLoadImpl(napi_env env,napi_callback_info info){ nlog("jsLoad
     {std::lock_guard<std::mutex>pk(g_playerMtx);
      g_playerThread=std::thread([gen,url,seekSec]{ nlog("player thread start"); ijkPlayerRun(gen,url,seekSec); nlog("player thread end"); });}
   }).detach();
+  // placeWindow now respects g_hidden: fresh load hides the popup
+  // (loading UI visible), keepVisible seek re-places the picture.
   placeWindow(true);
   napi_value r; napi_get_undefined(env,&r); return r;
 }

@@ -46,6 +46,8 @@ input[type="text"], .modal input { background: #1b1e24; color: #fff; border: 1px
 .loading, .error-box, .audio-cover { position: absolute; inset: 0; display: flex; flex-direction: column;
   align-items: center; justify-content: center; gap: 14px; color: #c9ced6; background: #000; z-index: 2; }
 .error-box { color: #ff8a80; padding: 24px; text-align: center; }
+.loading-name { max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #9aa3af; font-size: 13px; }
+.error-actions { display: flex; gap: 10px; }
 
 .controls { background: #1b1e24; padding: 6px 14px 10px; border-top: 1px solid #262a31; }
 .seek { position: relative; height: 16px; cursor: pointer; }

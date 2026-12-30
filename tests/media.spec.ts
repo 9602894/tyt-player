@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   ASSOCIATED_EXTS, AUDIO_EXTS, MEDIA_EXTS, PLAYLIST_EXTS, SUBTITLE_EXTS, VIDEO_EXTS,
-  displayName, extOf, isAudioPath, isHlsUrl, isMediaPath, isNetworkUrl, isPlaylistPath,
+  OPEN_WATCHDOG_MS, describePathForLog, displayName, extOf, localFileError, isAudioPath, isHlsUrl, isMediaPath, isNetworkUrl, isPlaylistPath,
   isScannableMediaPath, isSubtitlePath, isTsUrl, isVideoPath, naturalCompare, nextIndex,
   parsePlaylistEntries, prevIndex, shouldAttemptPath, sniffStreamKind, sortPlaylist,
 } from '../src/shared/media';
@@ -124,5 +124,34 @@ describe('playlist ordering', () => {
   it('next/prev bounds (auto-next stops at end)', () => {
     expect(nextIndex(0, 3)).toBe(1); expect(nextIndex(2, 3)).toBe(-1);
     expect(prevIndex(0)).toBe(-1); expect(prevIndex(2)).toBe(1);
+  });
+});
+
+describe('open guard: long CJK filename / pre-flight / watchdog (user log 2026-12-30 打不开)', () => {
+  it('log description keeps extension + length for long Chinese+Japanese names', () => {
+    // Synthetic name with the same shape as the user log (long
+    // Chinese title + Japanese kana + extension past char 80);
+    // the old slice(0,80) log cut it at the extension dot.
+    const name = 'D:\\下载目录\\TEST-001 一个很长很长的中文标题用来测试日志截断问题继续加长直到超过八十个字符仍然没有结束还要再加一段中文确保总长度足够长超过九十个字符才行啊 - さくらみこ.mp4';
+    expect(name.length).toBeGreaterThan(80);
+    const desc = describePathForLog(name);
+    expect(desc).toContain('.mp4');
+    expect(desc).toContain('ext=.mp4');
+    expect(desc).toContain('chars=' + name.length);
+    expect(desc).toContain('さくらみこ.mp4');
+    expect(desc.length).toBeLessThan(name.length + 30);
+    // Short paths pass through with the suffix only.
+    expect(describePathForLog('D:\\v\\a.mkv')).toBe('D:\\v\\a.mkv [chars=10 ext=.mkv]');
+    expect(describePathForLog('D:\\v\\noext')).toContain('ext=none');
+  });
+  it('local pre-flight: missing / directory / empty fail fast, real file passes', () => {
+    expect(localFileError(null)).toContain('不存在');
+    expect(localFileError({ isFile: false, size: 0 })).toContain('不是一个文件');
+    expect(localFileError({ isFile: true, size: 0 })).toContain('大小为 0');
+    expect(localFileError({ isFile: true, size: 12345 })).toBe('');
+  });
+  it('watchdog window is finite and after the native 20s open deadline', () => {
+    expect(OPEN_WATCHDOG_MS).toBeGreaterThan(20000);
+    expect(OPEN_WATCHDOG_MS).toBeLessThanOrEqual(30000);
   });
 });

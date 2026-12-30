@@ -75,6 +75,31 @@ describe('product identity + single ijkplayer kernel', () => {
     // New load never reports the previous file duration/seekable.
     expect(native).toContain('g_durSec=-1; g_seekable=0;');
   });
+  it('open hang guard: native deadline, hidden-until-started, watchdog (user 2026-12-30 打不开)', () => {
+    const native = read('native/ijkplayer/ijkplayer_live.cpp');
+    const ctl = read('src/main/player/PlayerController.ts');
+    const app = read('src/renderer/App.tsx');
+    // Interrupt deadline on open+find, cleared before playback reads.
+    expect(native).toContain('struct OpenInterruptCtx');
+    expect(native).toContain('ictx.deadlineUs=openT0+openBudgetUs');
+    expect(native).toContain('ictx.deadlineUs=0;');
+    expect(native).toContain('error-final 打开文件超时');
+    expect(native).toContain('step open_input done');
+    expect(native).toContain('step find_stream_info done');
+    // Black popup hidden until started so loading/error UI shows;
+    // relay seek may keep the picture (keepVisible).
+    expect(native).toContain('g_hidden=!keepVisible');
+    expect(native).toContain('SWP_HIDEWINDOW');
+    expect(ctl).toContain('this.ensure(win, true)');
+    expect(ctl).toContain('armOpenWatchdog');
+    expect(ctl).toContain('localFileError(st)');
+    expect(ctl).toContain('describePathForLog(target');
+    expect(ctl).not.toContain('slice(0, 80)');
+    // Pause before started must not latch.
+    expect(ctl).toContain('暂停忽略（尚未开始播放');
+    expect(app).toContain('正在打开');
+    expect(app).toContain('loadElapsed');
+  });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');
     expect(read('src/renderer/App.tsx')).toContain('不是官方 ijkplayer');

@@ -151,6 +151,49 @@ export function sniffStreamKind(contentType: string, head: Uint8Array): 'hls' | 
   return null;
 }
 
+/**
+ * Log-safe path description. The old load log hard-sliced the path
+ * at 80 chars, so a long Chinese/Japanese filename lost its
+ * extension in the log ("...めいさ.") and nobody could tell what
+ * format was being opened (user log 2026-12-30 13:18, file stuck
+ * at native "step open"). Keep head + tail so the extension and
+ * the end of the name survive, and always append char length +
+ * extension. This is ONLY for logs -- the full path is passed to
+ * the native kernel unchanged (UTF-8 via napi_get_value_string_utf8).
+ */
+export function describePathForLog(p: string, max = 80): string {
+  const s = String(p || '');
+  const ext = extOf(s);
+  const suffix = ` [chars=${s.length}${ext ? ` ext=.${ext}` : ' ext=none'}]`;
+  if (s.length <= max) return s + suffix;
+  const tailLen = 28;
+  const headLen = Math.max(10, max - tailLen - 1);
+  return `${s.slice(0, headLen)}…${s.slice(-tailLen)}${suffix}`;
+}
+
+/**
+ * Pre-flight check for a local file before it reaches the native
+ * kernel. Returns a user-facing Chinese error, or '' when the file
+ * looks playable. A missing/empty/directory path must fail fast in
+ * the UI instead of hanging inside avformat_open_input.
+ */
+export function localFileError(stat: { isFile: boolean; size: number } | null): string {
+  if (!stat) return '文件不存在或无法访问（可能已被移动、删除，或下载未完成）';
+  if (!stat.isFile) return '这不是一个文件（是文件夹或特殊文件），请选择视频/音频文件';
+  if (!(stat.size > 0)) return '文件大小为 0（可能还没下载完成），请等下载完再播放';
+  return '';
+}
+
+/**
+ * Controller watchdog: if the native kernel produces neither
+ * "started" nor "error-final" within this window after load/seek,
+ * surface a timeout error and interrupt the kernel. The native
+ * open/find_stream_info deadline (20s local) should fire first;
+ * this is the UI-level guarantee against a black screen with no
+ * feedback (user 2026-12-30: 打不开的样子).
+ */
+export const OPEN_WATCHDOG_MS = 25000;
+
 export function displayName(p: string): string {
   const s = String(p || '').trim();
   if (isNetworkUrl(s)) {
