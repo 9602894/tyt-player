@@ -88,15 +88,25 @@ async function main() {
   console.log(`[ci-player] mp4 advance PASS frames=${perf.frames} pos=${perf.pos} fps=${perf.fps} drops=${perf.drops} hwdec-logged`);
 
   // --- pause freezes ---
+  // Baseline must be a perf line emitted AFTER pause() returned
+  // (pause is a synchronous freeze: render/audio threads ack they
+  // parked before it returns). The old baseline read lastPerf()
+  // up to 2s stale, so frames presented before the pause counted
+  // against it (CI 2026-12-30: 34->39). With a fresh paused
+  // baseline, frames/position must be exactly frozen.
+  const perfCount = () => lines.filter((l) => l.startsWith('perf ')).length;
   addon.pause(true);
-  await sleep(800);
+  const pc0 = perfCount();
+  const perfA = await waitPerf((p) => p.paused === 1 && perfCount() > pc0, 10000, 'paused perf baseline');
   const posA = addon.position().position;
-  const framesA = (lastPerf() || {}).frames || 0;
+  const framesA = perfA.frames;
+  const pc1 = perfCount();
   await sleep(2200);
+  const perfB = await waitPerf((p) => p.paused === 1 && perfCount() > pc1, 10000, 'paused perf after');
   const posB = addon.position().position;
-  const framesB = (lastPerf() || {}).frames || 0;
-  assert(Math.abs(posB - posA) <= 0.35, `pause position moved ${posA}->${posB}`);
-  assert(framesB - framesA <= 3, `pause frames advanced ${framesA}->${framesB}`);
+  const framesB = perfB.frames;
+  assert(Math.abs(posB - posA) <= 0.05, `pause position moved ${posA}->${posB}`);
+  assert(framesB === framesA, `pause frames advanced ${framesA}->${framesB}`);
   console.log(`[ci-player] pause freeze PASS pos=${posA.toFixed(2)}->${posB.toFixed(2)} frames=${framesA}->${framesB}`);
   addon.pause(false);
 

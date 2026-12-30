@@ -102,12 +102,40 @@ if ($pkgExe -and $samplesOk) {
     if (Test-Path $shotPng) {
       Add-Type -AssemblyName System.Drawing
       $bmp = [System.Drawing.Bitmap]::FromFile($shotPng)
-      $colors = @{}
-      for ($x = 0; $x -lt $bmp.Width; $x += 40) {
-        for ($y = 0; $y -lt $bmp.Height; $y += 40) { $colors[$bmp.GetPixel($x, $y).ToArgb()] = 1 }
+      # capturePage sees only the renderer chrome (native picture
+      # popup is not in it; stage area is black), and the UI is
+      # dark + green by design, so a coarse distinct-color count
+      # cannot tell a healthy UI from a blank one (CI 2026-12-30:
+      # colors=8 at step 40 with the app playing fine). Sample
+      # densely and judge the chrome itself: green accent pixels
+      # (logo/play button/seek bar), light text pixels, dark-UI
+      # coverage, and non-dark content in the top bar and bottom
+      # controls regions (selftest pauses before capture so the
+      # controls are visible). White blank fails green/dark,
+      # black blank fails green/light/regions, bare background
+      # fails green/light.
+      $colors = @{}; $sampled = 0; $green = 0; $light = 0; $dark = 0
+      $topContent = 0; $bottomContent = 0
+      for ($x = 0; $x -lt $bmp.Width; $x += 5) {
+        for ($y = 0; $y -lt $bmp.Height; $y += 5) {
+          $px = $bmp.GetPixel($x, $y)
+          $colors[$px.ToArgb()] = 1; $sampled++
+          $lum = 0.2126 * $px.R + 0.7152 * $px.G + 0.0722 * $px.B
+          if ($px.G -gt 110 -and $px.G -gt $px.R + 40 -and $px.G -gt $px.B + 40) { $green++ }
+          if ($px.R -gt 170 -and $px.G -gt 170 -and $px.B -gt 170) { $light++ }
+          if ($lum -lt 45) { $dark++ }
+          if ($lum -ge 45) {
+            if ($y -lt 70) { $topContent++ }
+            if ($y -gt $bmp.Height - 110) { $bottomContent++ }
+          }
+        }
       }
-      $shotOk = ($bmp.Width -gt 400) -and ($colors.Count -gt 8)
-      Write-Host "[ci-selftest] screenshot $($bmp.Width)x$($bmp.Height) colors=$($colors.Count) ok=$shotOk"
+      $darkFrac = if ($sampled) { $dark / $sampled } else { 0 }
+      $shotOk = ($bmp.Width -gt 400) -and ($bmp.Height -gt 300) -and
+        ($colors.Count -ge 20) -and ($green -ge 30) -and ($light -ge 30) -and
+        ($darkFrac -gt 0.3) -and ($darkFrac -lt 0.98) -and
+        ($topContent -ge 20) -and ($bottomContent -ge 20)
+      Write-Host "[ci-selftest] screenshot $($bmp.Width)x$($bmp.Height) colors=$($colors.Count) green=$green light=$light darkFrac=$([math]::Round($darkFrac,3)) top=$topContent bottom=$bottomContent ok=$shotOk"
       $bmp.Dispose()
       Copy-Item $shotPng 'ci-smoke.png' -Force
     }

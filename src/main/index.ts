@@ -209,6 +209,15 @@ async function runSelfTest(): Promise<void> {
     if (!(s2 - s1 > 2.6)) throw new Error(`speed2x advance=${(s2 - s1).toFixed(2)}`);
     steps.push('speed:ok');
     await js(`window.__tyt.setSpeed(1)`);
+    // Screenshot with controls forced visible: pause (controls stay
+    // shown while paused) + mousemove poke. capturePage cannot see
+    // the native owned-popup picture (that area is black), so the
+    // CI check judges the renderer chrome: top bar, controls,
+    // panel, green accent, text. Capturing mid-playback with
+    // auto-hidden controls left almost only black + dark bars
+    // (CI 2026-12-30: colors=8 at coarse sampling).
+    await js(`window.__tyt.pause(); window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }))`);
+    await new Promise((r) => setTimeout(r, 500));
     const img = await win.webContents.capturePage();
     writeFileSync(shot, img.toPNG());
     steps.push(`screenshot:${img.getSize().width}x${img.getSize().height}`);

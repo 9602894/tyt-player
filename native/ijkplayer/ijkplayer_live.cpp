@@ -86,6 +86,15 @@ static HWND g_hwnd=nullptr; static HWND g_parent=nullptr;
 static std::atomic<bool> g_quit{false}, g_hidden{true}, g_disposed{false}, g_muted{false}; static std::atomic<double> g_volume{1.0};
 static std::atomic<int> g_gen{0};
 static std::atomic<bool> g_paused{false};
+// Pause handshake: jsPause(true) must not return until the render
+// and audio threads have parked, otherwise frames already popped
+// (pacing wait / in-flight Present) still present after the pause
+// call and the picture visibly advances (CI 2026-12-30: frames
+// 34->39, pos 2.5->2.667 while paused=1). Each pause bumps the
+// epoch; parked threads ack that epoch.
+static std::atomic<long long> g_pauseEpoch{0};
+static std::atomic<long long> g_renderPauseAck{-1}, g_audioPauseAck{-1};
+static std::atomic<bool> g_renderActive{false}, g_audioActive{false};
 static std::atomic<double> g_speed{1.0};
 static std::atomic<int> g_aspect{0}; // 0 fit 1 stretch 2 16:9 3 4:3
 static std::atomic<long long> g_loadT0{0};
@@ -244,10 +253,22 @@ struct AudioSink{
     if(FAILED(client->GetCurrentPadding(&pad)))return -1;
     long long played=written.load()-(long long)pad; return played>0?played/48000.0:0;
   }
+  // Pause = stop the device, keep the queued samples (ffplay
+  // SDL_PauseAudioDevice semantics): sound stops now, resume
+  // continues contiguously, written/pos stay frozen. Null sink
+  // has no device; its pacing rebases in write() after a park.
+  void setPaused(bool p){ if(nullSink||!client||!ok)return;
+    if(p)client->Stop(); else client->Start(); }
   void write(const float* data,int frames,int gen){
     if(nullSink){ if(!data||frames<=0)return;
       long long t0=nullT0.load(); if(!t0){t0=av_gettime();nullT0=t0;}
       long long target=t0+(written.load()+frames)*1000000LL/48000-120000;
+      // After a pause/stall the target is far in the past; without
+      // rebasing, writes burst until written catches wall time and
+      // the audio clock sprints, dropping video frames on resume.
+      long long now0=av_gettime();
+      if(target<now0-200000){ nullT0=now0+120000-written.load()*1000000LL/48000;
+        target=nullT0.load()+(written.load()+frames)*1000000LL/48000-120000; }
       while(gen==g_gen.load()&&!g_quit.load()){
         long long now=av_gettime(); if(now>=target)break;
         Sleep((DWORD)std::min<long long>(5,(target-now)/1000+1)); }
@@ -804,10 +825,19 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
 
     // Render thread: pace frames to the audio master clock.
     std::thread rth([&]{ SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
-      timeBeginPeriod(1);
+      timeBeginPeriod(1); g_renderActive=true;
+      // Park while paused and ack the pause epoch so jsPause only
+      // returns once no further frame can present. Used at loop
+      // top, inside the pacing wait (a popped frame must not
+      // present via the stalled-clock break while paused) and
+      // right before renderFrame.
+      auto parkIfPaused=[&]{
+        while(g_paused.load()&&gen==g_gen.load()&&!g_quit.load()){
+          g_renderPauseAck=g_pauseEpoch.load(); Sleep(10); } };
       double gateStart=av_gettime()/1e6; bool gated=false;
       while(gen==g_gen.load()&&!g_quit.load()){
-        while(g_paused.load()&&gen==g_gen.load()&&!g_quit.load())Sleep(20);
+        parkIfPaused();
+        if(gen!=g_gen.load()||g_quit.load())break;
         RendererFrameQueue::Item it; if(!pictq.pop(it)){if(pictq.eof.load()&&pictq.size()==0)break;continue;}
         double pts=it.pts, dur=it.dur>0?it.dur:0.033;
         // Drop late frames before sleeping: dropping after a pacing
@@ -822,6 +852,11 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
           // the clock advances; break out only on a stalled clock.
           double waitStart=av_gettime()/1e6, lastClk=audclk.get(), lastAdv=waitStart;
           while(gen==g_gen.load()&&!g_quit.load()){
+            if(g_paused.load()){ parkIfPaused();
+              // Resume: restart the stall timers, the clock was
+              // frozen during the pause, not stalled.
+              waitStart=av_gettime()/1e6; lastClk=audclk.get(); lastAdv=waitStart;
+              if(gen!=g_gen.load()||g_quit.load())break; continue; }
             double clk=audclk.get(), now=av_gettime()/1e6;
             if(isnan(clk)){ if(now-waitStart>5.0)break; Sleep(5); continue; }
             double diff=pts-clk;
@@ -836,6 +871,11 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
         double diff=haveAudio&&pts>=0?pts-audclk.get():NAN;
         if(started.load()&&!isnan(diff)&&diff<-0.15&&pictq.size()>0){
           drops++; av_frame_free(&it.fr); continue; }
+        // Final gate: a pause that landed during pacing/no-audio
+        // sleep holds this frame instead of presenting it.
+        parkIfPaused();
+        if(gen!=g_gen.load()||g_quit.load()){ av_frame_free(&it.fr); break; }
+        diff=haveAudio&&pts>=0?pts-audclk.get():NAN;
         if(renderFrame(it.fr,false) /* Present(0): DWM composites flip swapchain; vsync-blocking Present jittered 50fps m3u8 (log fps 7-24) */){
           frames++; lastRenderPts=pts;
           if(gated&&!isnan(diff)){rDiffMs+=(long long)(diff*1000);rDiffN++;}
@@ -857,14 +897,28 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
         }
         av_frame_free(&it.fr);
       }
+      g_renderActive=false;
     });
 
     std::thread ath([&]{ SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
       CoInitializeEx(nullptr,COINIT_MULTITHREADED);
       if(!ac){CoUninitialize();return;}
+      g_audioActive=true;
       AVFrame* fr=av_frame_alloc(); SwrContext* swr=nullptr; bool wroteAudio=false; double curSpeed=0;
+      bool devicePaused=false;
+      // Park while paused: stop the device (queued samples kept,
+      // sound stops now), ack the pause epoch, resume on unpark.
+      // If the run ends while parked, stopPlayer silence()/reset()
+      // owns the device state for the next load.
+      auto parkAudioIfPaused=[&]{
+        while(g_paused.load()&&gen==g_gen.load()&&!g_quit.load()){
+          if(!devicePaused){ was.setPaused(true); devicePaused=true; }
+          g_audioPauseAck=g_pauseEpoch.load(); Sleep(10); }
+        if(devicePaused&&gen==g_gen.load()&&!g_quit.load()){
+          was.setPaused(false); devicePaused=false; } };
       while(gen==g_gen.load()&&!g_quit.load()){
-        while(g_paused.load()&&gen==g_gen.load()&&!g_quit.load())Sleep(20);
+        parkAudioIfPaused();
+        if(gen!=g_gen.load()||g_quit.load())break;
         AVPacket* p=aq.pop(); if(!p){if(aq.eof.load())break;continue;}
         auto dt0=av_gettime();
         if(avcodec_send_packet(ac,p)<0){av_packet_free(&p);continue;}
@@ -887,13 +941,19 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
           int n=swr_convert(swr,&o,cap,(const uint8_t**)fr->data,fr->nb_samples);
           if(n>0&&haveAudio){
             {auto w0=av_gettime();
-             while(!gateOpen.load()&&gen==g_gen.load()&&!g_quit.load()&&av_gettime()-w0<5000000)Sleep(5);}
+             while(!gateOpen.load()&&gen==g_gen.load()&&!g_quit.load()&&av_gettime()-w0<5000000){
+               if(g_paused.load()){ parkAudioIfPaused(); w0=av_gettime(); continue; }
+               Sleep(5); }}
             if(!wroteAudio&&apts>=0){
               char b[160];snprintf(b,sizeof b,"first-audio firstPts=%.3f firstAudioMs=%lld",apts,
                 g_loadT0.load()?(long long)((av_gettime()-g_loadT0.load())/1000):-1LL);out(b);
               if(vi<0&&!started.exchange(true)){
                 char b2[128];snprintf(b2,sizeof b2,"started 0x0 hwdec=none audio=1 firstFrameMs=%lld",
                   g_loadT0.load()?(long long)((av_gettime()-g_loadT0.load())/1000):-1LL);out(b2);} }
+            // Hold the decoded buffer while paused instead of
+            // feeding the device/clock after the pause call.
+            parkAudioIfPaused();
+            if(gen!=g_gen.load()||g_quit.load()){ av_frame_unref(fr); break; }
             was.write(buf.data(),n,gen); wroteAudio=true;
             if(apts>=0){
               // Heard content = frame end - WASAPI padding - stream
@@ -908,7 +968,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
         }
         aDecMs+=(av_gettime()-dt0)/1000; aDecN++;
       }
-      if(swr)swr_free(&swr); av_frame_free(&fr); CoUninitialize();
+      if(swr)swr_free(&swr); av_frame_free(&fr); g_audioActive=false; CoUninitialize();
     });
     if(vi<0){gateOpen=true; pictq.setEof();}
     out("step threads started");
@@ -1217,7 +1277,25 @@ static napi_value jsPosition(napi_env env,napi_callback_info){
 static napi_value jsPause(napi_env env,napi_callback_info info){
   size_t argc=1; napi_value argv[1]; napi_get_cb_info(env,info,&argc,argv,nullptr,nullptr);
   bool p=false; if(argc>=1)napi_get_value_bool(env,argv[0],&p);
-  g_paused=p; char b[64];snprintf(b,sizeof b,"pause %d",p?1:0);nlog(b);
+  if(p&&!g_paused.load()){
+    // Synchronous freeze: bump epoch, set paused, wait until the
+    // render+audio threads ack they are parked. After this call
+    // returns, no frame presents and no audio feeds, so the
+    // picture/sound/clock are truly frozen at the pause point.
+    long long epoch=++g_pauseEpoch; g_paused=true;
+    auto t0=av_gettime(); bool acked=false;
+    while(av_gettime()-t0<1500000){
+      bool rOk=!g_renderActive.load()||g_renderPauseAck.load()>=epoch;
+      bool aOk=!g_audioActive.load()||g_audioPauseAck.load()>=epoch;
+      if(rOk&&aOk){acked=true;break;}
+      Sleep(5);
+    }
+    char b[128];snprintf(b,sizeof b,"pause 1 ack=%d ackMs=%lld renderActive=%d audioActive=%d",
+      acked?1:0,(long long)((av_gettime()-t0)/1000),
+      g_renderActive.load()?1:0,g_audioActive.load()?1:0);nlog(b);
+  }else{
+    g_paused=p; char b[64];snprintf(b,sizeof b,"pause %d",p?1:0);nlog(b);
+  }
   napi_value r; napi_get_undefined(env,&r); return r;
 }
 static napi_value jsSpeed(napi_env env,napi_callback_info info){
