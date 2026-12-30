@@ -1,0 +1,13 @@
+node_modules/
+dist/
+release/
+release*/
+ffmpeg-dev/
+ffmpeg-dev.7z
+electron-headers/
+electron-headers.tar.gz
+resources/ijkplayer/*.node
+resources/ijkplayer/*.dll
+*.log
+ci-smoke.png
+.DS_Store

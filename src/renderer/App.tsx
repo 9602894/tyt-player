@@ -1,0 +1,479 @@
+// tyt万能播放器 UI: layout/function reference is iQIYI universal
+// player (dark + green, top bar, playlist panel, bottom controls);
+// no iQIYI trademark/logo/assets are used.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { displayName, isAudioPath, isHttpUrl, nextIndex, prevIndex, sortPlaylist } from '../shared/media';
+import { progressRatio, removeHistory, resumePosition, upsertHistory, type HistoryItem } from '../shared/history';
+import { cueAt, parseSrt, type Cue } from '../shared/srt';
+import { ASPECTS, SPEEDS, clampPos, formatTime, ratioOf } from '../shared/progress';
+
+interface PState { started: boolean; ended: boolean; error: string; url: string;
+  position: number; duration: number; seekable: boolean; live: boolean; buffered: number; paused: boolean }
+interface Prefs { volume: number; muted: boolean; speed: number; aspect: number; subtitleOn: boolean; playlistOpen: boolean }
+const EMPTY_STATE: PState = { started: false, ended: false, error: '', url: '', position: 0,
+  duration: 0, seekable: false, live: false, buffered: 0, paused: false };
+
+export default function App() {
+  const [playlist, setPlaylist] = useState<string[]>([]);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [prefs, setPrefs] = useState<Prefs>({ volume: 0.8, muted: false, speed: 1, aspect: 0, subtitleOn: true, playlistOpen: true });
+  const [current, setCurrent] = useState<string>('');
+  const [st, setSt] = useState<PState>(EMPTY_STATE);
+  const [displayPos, setDisplayPos] = useState(0);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [restoreVisible, setRestoreVisible] = useState(false);
+  const [panelTab, setPanelTab] = useState<'list' | 'history'>('list');
+  const [urlOpen, setUrlOpen] = useState(false);
+  const [urlText, setUrlText] = useState('');
+  const [about, setAbout] = useState<null | Record<string, string>>(null);
+  const [proxyInfo, setProxyInfo] = useState('');
+  const [cues, setCues] = useState<Cue[]>([]);
+  const [subtitleName, setSubtitleName] = useState('');
+  const [dragOver, setDragOver] = useState(false);
+  const [seekDrag, setSeekDrag] = useState<number | null>(null);
+
+  const stageRef = useRef<HTMLDivElement>(null);
+  const hideTimer = useRef<number | null>(null);
+  const restoreTimer = useRef<number | null>(null);
+  const basePos = useRef({ pos: 0, at: Date.now() });
+  const stateRef = useRef({ current, playlist, history, prefs, st, fullscreen });
+  stateRef.current = { current, playlist, history, prefs, st, fullscreen };
+  const prevVolume = useRef(0.8);
+  const lastSubText = useRef('');
+  const lastHistorySave = useRef(0);
+
+  const rectOf = useCallback(() => {
+    const el = stageRef.current;
+    if (!el) return { x: 0, y: 0, w: 640, h: 360 };
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left), y: Math.round(r.top), w: Math.max(2, Math.round(r.width)), h: Math.max(2, Math.round(r.height)) };
+  }, []);
+  const reportRect = useCallback(() => { void window.tyt.rect(rectOf()); }, [rectOf]);
+
+  const savePrefs = useCallback((p: Partial<Prefs>) => {
+    setPrefs((old) => { const next = { ...old, ...p }; void window.tyt.saveStore({ prefs: next }); return next; });
+  }, []);
+  const savePlaylist = useCallback((list: string[]) => {
+    setPlaylist(list); void window.tyt.saveStore({ playlist: list });
+  }, []);
+  const saveHistory = useCallback((list: HistoryItem[]) => {
+    setHistory(list); void window.tyt.saveStore({ history: list });
+  }, []);
+
+  const recordHistory = useCallback((path: string, position: number, duration: number) => {
+    if (!path) return;
+    const item: HistoryItem = { path, name: displayName(path), position, duration, updatedAt: Date.now() };
+    saveHistory(upsertHistory(stateRef.current.history, item));
+  }, [saveHistory]);
+
+  const loadSubtitleFor = useCallback(async (path: string) => {
+    setCues([]); setSubtitleName(''); lastSubText.current = '';
+    void window.tyt.subtitle('');
+    if (isHttpUrl(path)) return;
+    const sub = await window.tyt.findSubtitle(path) as string;
+    if (sub) {
+      const text = await window.tyt.readSubtitle(sub) as string;
+      const parsed = parseSrt(text);
+      if (parsed.length) { setCues(parsed); setSubtitleName(displayName(sub)); }
+    }
+  }, []);
+
+  const play = useCallback(async (path: string, opts?: { resume?: boolean; list?: string[] }) => {
+    const { history: hist, prefs: pf } = stateRef.current;
+    if (stateRef.current.current && stateRef.current.current !== path) {
+      recordHistory(stateRef.current.current, stateRef.current.st.position, stateRef.current.st.duration);
+    }
+    setCurrent(path); setSt({ ...EMPTY_STATE, url: path }); setDisplayPos(0);
+    basePos.current = { pos: 0, at: Date.now() };
+    const resume = opts?.resume === false ? 0 : resumePosition(hist.find((h) => h.path === path));
+    if (resume > 0) { setDisplayPos(resume); basePos.current = { pos: resume, at: Date.now() }; }
+    await loadSubtitleFor(path);
+    await window.tyt.play(path, rectOf(), resume);
+    void window.tyt.volume(pf.muted ? 0 : pf.volume);
+    void window.tyt.mute(pf.muted);
+    void window.tyt.speed(pf.speed);
+    void window.tyt.aspect(pf.aspect);
+    setControlsVisible(true);
+  }, [loadSubtitleFor, recordHistory, rectOf]);
+
+  const playIndex = useCallback((idx: number) => {
+    const list = stateRef.current.playlist;
+    if (idx >= 0 && idx < list.length) void play(list[idx]);
+  }, [play]);
+  const currentIndex = useMemo(() => playlist.indexOf(current), [playlist, current]);
+
+  const addAndPlay = useCallback((paths: string[]) => {
+    if (!paths.length) return;
+    const merged = sortPlaylist([...stateRef.current.playlist, ...paths]);
+    savePlaylist(merged);
+    void play(paths[0]);
+  }, [play, savePlaylist]);
+
+  const stop = useCallback(() => {
+    recordHistory(stateRef.current.current, stateRef.current.st.position, stateRef.current.st.duration);
+    void window.tyt.stop(); void window.tyt.subtitle('');
+    setCurrent(''); setSt(EMPTY_STATE); setDisplayPos(0);
+  }, [recordHistory]);
+
+  const togglePause = useCallback(() => {
+    if (!stateRef.current.current) return;
+    void window.tyt.pause(!stateRef.current.st.paused);
+    setSt((s) => ({ ...s, paused: !s.paused }));
+  }, []);
+
+  const seekTo = useCallback(async (sec: number) => {
+    const dur = stateRef.current.st.duration;
+    const target = clampPos(sec, dur);
+    setDisplayPos(target); basePos.current = { pos: target, at: Date.now() };
+    await window.tyt.seek(target);
+  }, []);
+
+  const setFullscreenUi = useCallback((on: boolean) => {
+    setFullscreen(on); setRestoreVisible(false);
+    void window.tyt.setFullscreen(on);
+    window.setTimeout(reportRect, 80);
+  }, [reportRect]);
+
+  // ---- init: store, state events, open-paths, fullscreen sync ----
+  useEffect(() => {
+    void (async () => {
+      const store = await window.tyt.getStore() as { history: HistoryItem[]; playlist: string[]; prefs: Prefs };
+      setHistory(store.history || []); setPlaylist(store.playlist || []);
+      if (store.prefs) { setPrefs(store.prefs); prevVolume.current = store.prefs.volume || 0.8; }
+    })();
+    const offState = window.tyt.onState((s) => {
+      const next = s as PState;
+      setSt(next);
+      basePos.current = { pos: next.position, at: Date.now() };
+      setDisplayPos(next.position);
+    });
+    const offOpen = window.tyt.onOpenPaths((paths) => addAndPlay(paths as string[]));
+    const offFs = window.tyt.onFullscreen((on) => { setFullscreen(!!on); window.setTimeout(reportRect, 80); });
+    return () => { offState(); offOpen(); offFs(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ended -> auto next
+  useEffect(() => {
+    if (!st.ended || !current) return;
+    recordHistory(current, st.duration, st.duration);
+    const n = nextIndex(currentIndex, playlist.length);
+    if (n >= 0) void play(playlist[n], { resume: false });
+    else { setCurrent(''); void window.tyt.stop(); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [st.ended]);
+
+  // smooth display position + subtitle cue + periodic history save
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      const { st: s, prefs: pf, current: cur } = stateRef.current;
+      if (!cur) return;
+      let pos = basePos.current.pos;
+      if (s.started && !s.paused && !s.ended) pos += ((Date.now() - basePos.current.at) / 1000) * pf.speed;
+      pos = clampPos(pos, s.duration);
+      if (seekDrag === null) setDisplayPos(pos);
+      const text = pf.subtitleOn ? cueAt(cues, pos) : '';
+      if (text !== lastSubText.current) { lastSubText.current = text; void window.tyt.subtitle(text); }
+      if (s.started && Date.now() - lastHistorySave.current > 5000) {
+        lastHistorySave.current = Date.now();
+        recordHistory(cur, pos, s.duration);
+      }
+    }, 250);
+    return () => window.clearInterval(t);
+  }, [cues, recordHistory, seekDrag]);
+
+  // rect reporting on stage resize
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => reportRect());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [reportRect]);
+  useEffect(() => { window.setTimeout(reportRect, 60); }, [controlsVisible, fullscreen, restoreVisible, prefs.playlistOpen, reportRect]);
+
+  // CI hooks (real host path self-test)
+  useEffect(() => {
+    (window as unknown as { __tyt: unknown }).__tyt = {
+      state: () => ({ ...stateRef.current.st, position: displayPos, current: stateRef.current.current }),
+      pause: () => { void window.tyt.pause(true); setSt((s) => ({ ...s, paused: true })); },
+      seek: (sec: number) => seekTo(sec),
+      setSpeed: (x: number) => { savePrefs({ speed: x }); void window.tyt.speed(x); },
+      playIndex,
+    };
+  }, [displayPos, playIndex, savePrefs, seekTo]);
+
+  const pokeControls = useCallback(() => {
+    setControlsVisible(true);
+    if (hideTimer.current) window.clearTimeout(hideTimer.current);
+    hideTimer.current = window.setTimeout(() => {
+      if (stateRef.current.current && stateRef.current.st.started && !stateRef.current.st.paused) setControlsVisible(false);
+    }, 3000);
+  }, []);
+
+  const onStageMouseMove = (e: React.MouseEvent) => {
+    if (fullscreen) {
+      const nearCorner = e.clientX > window.innerWidth - 180 && e.clientY > window.innerHeight - 90;
+      if (nearCorner) {
+        setRestoreVisible(true);
+        if (restoreTimer.current) window.clearTimeout(restoreTimer.current);
+        restoreTimer.current = window.setTimeout(() => setRestoreVisible(false), 1600);
+      }
+      return;
+    }
+    pokeControls();
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.code === 'Space') { e.preventDefault(); togglePause(); }
+      else if (e.key === 'ArrowRight') void seekTo(displayPos + 10);
+      else if (e.key === 'ArrowLeft') void seekTo(displayPos - 10);
+      else if (e.key === 'ArrowUp') { e.preventDefault(); changeVolume(Math.min(1, prefs.volume + 0.1)); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); changeVolume(Math.max(0, prefs.volume - 0.1)); }
+      else if (e.key === 'Escape' && fullscreen) setFullscreenUi(false);
+      else if (e.key === 'f' || e.key === 'F') setFullscreenUi(!fullscreen);
+      else if (e.key === 'm' || e.key === 'M') toggleMute();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [displayPos, fullscreen, prefs.volume, togglePause, seekTo, setFullscreenUi]);
+
+  const changeVolume = (v: number) => {
+    if (v > 0) prevVolume.current = v;
+    savePrefs({ volume: v, muted: v === 0 });
+    void window.tyt.volume(v); void window.tyt.mute(v === 0);
+  };
+  const toggleMute = () => {
+    if (prefs.muted || prefs.volume === 0) changeVolume(prevVolume.current || 0.8);
+    else { prevVolume.current = prefs.volume; savePrefs({ muted: true }); void window.tyt.mute(true); }
+  };
+
+  const onDrop = async (e: React.DragEvent) => {
+    e.preventDefault(); setDragOver(false);
+    const paths = [...e.dataTransfer.files].map((f) => window.tyt.pathForFile(f)).filter(Boolean) as string[];
+    if (!paths.length) return;
+    const expanded = await window.tyt.expandPaths(paths) as string[];
+    addAndPlay(expanded);
+  };
+
+  const openAbout = async () => {
+    const a = await window.tyt.about() as Record<string, string>;
+    const p = await window.tyt.proxyView() as { mode: string; url: string; pacUrl: string };
+    setProxyInfo(p.mode === 'system' ? `自动跟随系统代理 ${p.url || `(PAC ${p.pacUrl})`}` : '直连（系统代理未开）');
+    setAbout(a);
+  };
+
+  const duration = st.duration;
+  const ratio = ratioOf(seekDrag ?? displayPos, duration);
+  const bufferedRatio = duration > 0 ? Math.min(1, (displayPos + st.buffered) / duration) : 0;
+  const playing = !!current;
+  const showControls = !fullscreen && (controlsVisible || !playing || st.paused);
+
+  const onSeekPointer = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!st.seekable || !(duration > 0)) return;
+    const el = e.currentTarget; const r = el.getBoundingClientRect();
+    const ratioAt = (x: number) => Math.max(0, Math.min(1, (x - r.left) / r.width));
+    setSeekDrag(ratioAt(e.clientX) * duration);
+    const move = (ev: PointerEvent) => setSeekDrag(ratioAt(ev.clientX) * duration);
+    const up = (ev: PointerEvent) => {
+      window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up);
+      const target = ratioAt(ev.clientX) * duration; setSeekDrag(null); void seekTo(target);
+    };
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+  };
+
+  return (
+    <div className={`app${fullscreen ? ' fs' : ''}`}
+      onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+      onDragLeave={() => setDragOver(false)} onDrop={onDrop}>
+      {!fullscreen && (
+        <header className="topbar">
+          <div className="logo"><span className="logo-mark">▶</span> tyt万能播放器</div>
+          <div className="top-actions">
+            <button onClick={async () => addAndPlay(await window.tyt.openFiles() as string[])}>打开文件</button>
+            <button onClick={async () => addAndPlay(await window.tyt.openFolder() as string[])}>打开文件夹</button>
+            <button onClick={() => setUrlOpen(true)}>打开网址</button>
+            <button onClick={() => void openAbout()}>设置 / 关于</button>
+          </div>
+        </header>
+      )}
+      <div className="main">
+        <section className="stage-wrap">
+          <div ref={stageRef} className={`stage${dragOver ? ' drag' : ''}`}
+            onMouseMove={onStageMouseMove}
+            onDoubleClick={() => setFullscreenUi(!fullscreen)}
+            onClick={() => { if (playing && !fullscreen) togglePause(); }}
+            onWheel={(e) => { if (playing) changeVolume(Math.max(0, Math.min(1, prefs.volume + (e.deltaY < 0 ? 0.05 : -0.05)))); }}
+            style={fullscreen && restoreVisible ? { marginBottom: 44 } : undefined}>
+            {!playing && (
+              <div className="empty">
+                <div className="empty-icon">▶</div>
+                <div className="empty-title">tyt万能播放器</div>
+                <p>支持 MP4 / MKV / AVI / MOV / FLV / TS / WMV / RMVB / WebM 等视频，MP3 / FLAC 等音频，及网络视频 / m3u8</p>
+                <button className="primary" onClick={async () => addAndPlay(await window.tyt.openFiles() as string[])}>打开文件</button>
+                <p className="hint">或把视频文件 / 文件夹拖到窗口里直接播放</p>
+                {history.length > 0 && (
+                  <div className="recent">
+                    <div className="recent-head"><span>最近播放</span>
+                      <button className="link" onClick={() => saveHistory([])}>清空</button></div>
+                    {history.slice(0, 6).map((h) => (
+                      <div key={h.path} className="recent-item" onDoubleClick={() => void play(h.path)}>
+                        <span className="recent-name" title={h.path}>{h.name}</span>
+                        <span className="recent-pos">{formatTime(h.position)}{h.duration > 0 ? ` / ${formatTime(h.duration)}` : ''}</span>
+                        <span className="recent-bar"><i style={{ width: `${progressRatio(h) * 100}%` }} /></span>
+                        <button className="link" onClick={() => void play(h.path)}>续播</button>
+                        <button className="link" onClick={() => saveHistory(removeHistory(history, h.path))}>删除</button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {playing && !st.started && !st.error && <div className="loading">正在打开…</div>}
+            {playing && isAudioPath(current) && st.started && (
+              <div className="audio-cover"><div className="empty-icon">♪</div><div>{displayName(current)}</div></div>
+            )}
+            {st.error && (
+              <div className="error-box">播放失败：{st.error}
+                <button className="primary" onClick={() => void play(current, { resume: false })}>重试</button>
+              </div>
+            )}
+          </div>
+          {fullscreen && restoreVisible && (
+            <button className="restore" onClick={() => setFullscreenUi(false)}>⛶ 退出全屏</button>
+          )}
+          {showControls && (
+            <div className="controls" onMouseMove={pokeControls}>
+              <div className={`seek${st.seekable && duration > 0 ? '' : ' disabled'}`} onPointerDown={onSeekPointer}>
+                <div className="seek-buffered" style={{ width: `${bufferedRatio * 100}%` }} />
+                <div className="seek-played" style={{ width: `${ratio * 100}%` }} />
+                <div className="seek-thumb" style={{ left: `${ratio * 100}%` }} />
+              </div>
+              <div className="control-row">
+                <button title="上一集" disabled={prevIndex(currentIndex) < 0}
+                  onClick={() => playIndex(prevIndex(currentIndex))}>⏮</button>
+                <button className="play-btn" title="播放/暂停 (空格)" onClick={togglePause} disabled={!playing}>
+                  {st.paused || !st.started ? '▶' : '⏸'}</button>
+                <button title="下一集" disabled={nextIndex(currentIndex, playlist.length) < 0}
+                  onClick={() => playIndex(nextIndex(currentIndex, playlist.length))}>⏭</button>
+                <button title="停止" onClick={stop} disabled={!playing}>⏹</button>
+                <span className="time">{formatTime(seekDrag ?? displayPos)} / {duration > 0 ? formatTime(duration) : (st.live ? '直播' : '--:--')}</span>
+                <span className="now-name" title={current}>{playing ? displayName(current) : ''}</span>
+                <span className="spacer" />
+                <button title={prefs.muted ? '恢复声音' : '静音'} onClick={toggleMute}>{prefs.muted || prefs.volume === 0 ? '🔇' : '🔊'}</button>
+                <input className="volume" type="range" min={0} max={1} step={0.01}
+                  value={prefs.muted ? 0 : prefs.volume} onChange={(e) => changeVolume(Number(e.target.value))} />
+                <select title="倍速" value={prefs.speed} onChange={(e) => {
+                  const x = Number(e.target.value); savePrefs({ speed: x }); void window.tyt.speed(x);
+                }}>{SPEEDS.map((x) => <option key={x} value={x}>{x}x</option>)}</select>
+                <select title="画面比例" value={prefs.aspect} onChange={(e) => {
+                  const m = Number(e.target.value); savePrefs({ aspect: m }); void window.tyt.aspect(m);
+                }}>{ASPECTS.map((a) => <option key={a.mode} value={a.mode}>{a.label}</option>)}</select>
+                <button title={subtitleName ? `字幕：${subtitleName}` : '字幕（同名 .srt 自动加载）'}
+                  className={prefs.subtitleOn && cues.length ? 'active' : ''}
+                  onClick={() => savePrefs({ subtitleOn: !prefs.subtitleOn })}>字幕</button>
+                <button title="手动加载字幕文件" onClick={async () => {
+                  const p = await window.tyt.openSubtitle() as string;
+                  if (!p) return;
+                  const text = await window.tyt.readSubtitle(p) as string;
+                  const parsed = parseSrt(text);
+                  if (parsed.length) { setCues(parsed); setSubtitleName(displayName(p)); savePrefs({ subtitleOn: true }); }
+                }}>加载字幕</button>
+                <button title="播放列表" className={prefs.playlistOpen ? 'active' : ''}
+                  onClick={() => savePrefs({ playlistOpen: !prefs.playlistOpen })}>☰ 列表</button>
+                <button title="全屏 (F / 双击画面)" onClick={() => setFullscreenUi(true)}>⛶</button>
+              </div>
+            </div>
+          )}
+        </section>
+        {!fullscreen && prefs.playlistOpen && (
+          <aside className="panel">
+            <div className="panel-tabs">
+              <button className={panelTab === 'list' ? 'active' : ''} onClick={() => setPanelTab('list')}>播放列表 ({playlist.length})</button>
+              <button className={panelTab === 'history' ? 'active' : ''} onClick={() => setPanelTab('history')}>历史 ({history.length})</button>
+            </div>
+            {panelTab === 'list' ? (
+              <>
+                <div className="panel-actions">
+                  <button onClick={async () => {
+                    const files = await window.tyt.openFiles() as string[];
+                    if (files.length) savePlaylist(sortPlaylist([...playlist, ...files]));
+                  }}>添加文件</button>
+                  <button onClick={async () => {
+                    const files = await window.tyt.openFolder() as string[];
+                    if (files.length) savePlaylist(sortPlaylist([...playlist, ...files]));
+                  }}>添加文件夹</button>
+                  <button onClick={() => savePlaylist([])}>清空</button>
+                </div>
+                <div className="panel-list">
+                  {playlist.map((p, i) => (
+                    <div key={`${p}-${i}`} className={`panel-item${p === current ? ' current' : ''}`}
+                      onDoubleClick={() => playIndex(i)} title={p}>
+                      <span className="idx">{p === current ? '▶' : i + 1}</span>
+                      <span className="pname">{displayName(p)}</span>
+                      <button className="link" onClick={() => savePlaylist(playlist.filter((_, j) => j !== i))}>删除</button>
+                    </div>
+                  ))}
+                  {playlist.length === 0 && <p className="panel-empty">暂无文件，打开文件或拖入文件夹添加</p>}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="panel-actions"><button onClick={() => saveHistory([])}>清空历史</button></div>
+                <div className="panel-list">
+                  {history.map((h) => (
+                    <div key={h.path} className="panel-item" onDoubleClick={() => void play(h.path)} title={h.path}>
+                      <span className="pname">{h.name}</span>
+                      <span className="recent-pos">{formatTime(h.position)}</span>
+                      <button className="link" onClick={() => void play(h.path)}>续播</button>
+                      <button className="link" onClick={() => saveHistory(removeHistory(history, h.path))}>删除</button>
+                    </div>
+                  ))}
+                  {history.length === 0 && <p className="panel-empty">暂无播放历史</p>}
+                </div>
+              </>
+            )}
+          </aside>
+        )}
+      </div>
+
+      {urlOpen && (
+        <div className="modal-mask" onClick={() => setUrlOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h3>打开网址</h3>
+            <input autoFocus placeholder="http(s)://…/video.mp4 或 .m3u8" value={urlText}
+              onChange={(e) => setUrlText(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && urlText.trim()) { setUrlOpen(false); addAndPlay([urlText.trim()]); } }} />
+            <div className="modal-actions">
+              <button onClick={() => setUrlOpen(false)}>取消</button>
+              <button className="primary" disabled={!urlText.trim()}
+                onClick={() => { setUrlOpen(false); addAndPlay([urlText.trim()]); }}>播放</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {about && (
+        <div className="modal-mask" onClick={() => setAbout(null)}>
+          <div className="modal about" onClick={(e) => e.stopPropagation()}>
+            <h3>tyt万能播放器</h3>
+            <p>版本提交：<code>{about.sha}</code>（{about.version}）</p>
+            <p>发布页：{about.releaseUrl}</p>
+            <p>内核：ijkplayer（程序内 libav 管线，硬解优先）。Windows 没有官方 ijkplayer 内核，本程序不是官方 ijkplayer，而是按 ijkplayer 方式实现的内置管线。</p>
+            <p>网络：{proxyInfo}（自动跟随 Windows 系统代理，本地文件不走代理）</p>
+            <p>数据目录：{about.dataDir}（卸载保留历史/播放列表）</p>
+            <p>诊断日志：{about.logsDir}\player.log（播放卡顿时可直接回传）</p>
+            <div className="modal-actions">
+              <button onClick={() => void window.tyt.openLogDir()}>打开日志目录</button>
+              <button className="primary" onClick={() => setAbout(null)}>关闭</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

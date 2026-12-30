@@ -1,0 +1,140 @@
+# CI self-test gate (Windows runner, after packaging). Failure exits 1
+# before any release upload. Covers:
+#  1) packaged ijkplayer .node real load + local mp4/mkv/ts/mp3 play
+#     (scripts/ci-player-test.cjs under the packaged exe)
+#  2) packaged app real host path: argv mp4 plays, position advances,
+#     pause freezes, seek lands, 2x speed, screenshot non-blank,
+#     player.log has perf/fps, process exits with no residual
+#  3) static identity: tyt name, single ijkplayer kernel, uninstall
+#     keeps data. CI has no GPU: hardware decode is NOT asserted.
+$ErrorActionPreference = 'Continue'
+$results = [ordered]@{}
+
+$pkgExe = Get-ChildItem -Path 'release*' -Recurse -Filter 'tyt-player.exe' -ErrorAction SilentlyContinue |
+  Where-Object { $_.FullName -match 'win-unpacked' } | Select-Object -First 1
+$nodePkg = Get-ChildItem -Path 'release*' -Recurse -Filter 'ijkplayer-live.node' -ErrorAction SilentlyContinue |
+  Where-Object { $_.FullName -match 'win-unpacked' } | Select-Object -First 1
+$ffExe = 'ffmpeg-dev/bin/ffmpeg.exe'
+Write-Host "[ci-selftest] exe=$($pkgExe.FullName) node=$($nodePkg.FullName) ffmpeg=$(Test-Path $ffExe)"
+
+# --- generate local samples ---
+$samplesOk = $false
+$mp4 = Join-Path $env:TEMP 'ci-sample.mp4'
+$mkv = Join-Path $env:TEMP 'ci-sample.mkv'
+$ts  = Join-Path $env:TEMP 'ci-sample.ts'
+$mp3 = Join-Path $env:TEMP 'ci-sample.mp3'
+if (Test-Path $ffExe) {
+  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=14:size=640x360:rate=30' -f lavfi -i 'sine=frequency=440:duration=14' -c:v libx264 -pix_fmt yuv420p -g 30 -c:a aac -shortest $mp4
+  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=14:size=640x360:rate=30' -f lavfi -i 'sine=frequency=550:duration=14' -c:v libx264 -pix_fmt yuv420p -g 30 -c:a aac -shortest $mkv
+  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=14:size=640x360:rate=30' -f lavfi -i 'sine=frequency=660:duration=14' -c:v mpeg2video -g 30 -c:a aac -f mpegts $ts
+  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:duration=6' -c:a libmp3lame $mp3
+  $samplesOk = (Test-Path $mp4) -and (Test-Path $mkv) -and (Test-Path $ts) -and (Test-Path $mp3)
+}
+Write-Host "[ci-selftest] samples ok=$samplesOk"
+$results['samples'] = [bool]$samplesOk
+
+# --- 1) native addon real playback ---
+$results['native-play'] = $false
+if ($pkgExe -and $nodePkg -and $samplesOk) {
+  try {
+    Add-Type -AssemblyName System.Windows.Forms
+    $form = New-Object System.Windows.Forms.Form
+    $form.Width = 900; $form.Height = 600; $form.Show()
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $pkgExe.FullName
+    $psi.Arguments = '"' + (Resolve-Path 'scripts/ci-player-test.cjs').Path + '"'
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1'
+    $psi.EnvironmentVariables['TYT_NULL_AUDIO'] = '1'
+    $psi.EnvironmentVariables['TYT_PLAYER_LOG'] = (Join-Path $env:TEMP 'player-native.log')
+    $psi.EnvironmentVariables['CI_NODE'] = $nodePkg.FullName
+    $psi.EnvironmentVariables['CI_MP4'] = $mp4
+    $psi.EnvironmentVariables['CI_MKV'] = $mkv
+    $psi.EnvironmentVariables['CI_TS'] = $ts
+    $psi.EnvironmentVariables['CI_MP3'] = $mp3
+    $psi.EnvironmentVariables['CI_HWND'] = [string]$form.Handle
+    $lp = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $lp.StandardOutput.ReadToEndAsync()
+    $errTask = $lp.StandardError.ReadToEndAsync()
+    if (-not $lp.WaitForExit(260000)) { try { $lp.Kill() } catch {}; Write-Host '[ci-selftest] native-play timeout' }
+    else { $results['native-play'] = ($lp.ExitCode -eq 0); Write-Host "[ci-selftest] native-play exit=$($lp.ExitCode)" }
+    $outTask.Wait(5000) | Out-Null; $errTask.Wait(5000) | Out-Null
+    Write-Host $outTask.Result; Write-Host $errTask.Result
+    $form.Close()
+  } catch { Write-Host "[ci-selftest] native-play error: $($_.Exception.Message)" }
+}
+Write-Host "[ci-selftest] native-play: $(if ($results['native-play']) {'PASS'} else {'FAIL'})"
+
+# --- 2) packaged app host path ---
+$results['app-host'] = $false
+if ($pkgExe -and $samplesOk) {
+  try {
+    $resultJson = Join-Path $env:TEMP 'ci-app-result.json'
+    $shotPng = Join-Path $env:TEMP 'ci-smoke.png'
+    Remove-Item $resultJson, $shotPng -Force -ErrorAction SilentlyContinue
+    $psi2 = New-Object System.Diagnostics.ProcessStartInfo
+    $psi2.FileName = $pkgExe.FullName
+    $psi2.Arguments = '"' + $mp4 + '"'
+    $psi2.UseShellExecute = $false
+    $psi2.EnvironmentVariables['TYT_CI_SELFTEST'] = '1'
+    $psi2.EnvironmentVariables['TYT_CI_RESULT'] = $resultJson
+    $psi2.EnvironmentVariables['TYT_CI_SHOT'] = $shotPng
+    $psi2.EnvironmentVariables['TYT_NULL_AUDIO'] = '1'
+    $ap = [System.Diagnostics.Process]::Start($psi2)
+    if (-not $ap.WaitForExit(120000)) { try { $ap.Kill() } catch {}; Write-Host '[ci-selftest] app-host timeout' }
+    $exitCode = $ap.ExitCode
+    Start-Sleep -Seconds 2
+    $residual = Get-Process -Name 'tyt-player' -ErrorAction SilentlyContinue
+    $json = if (Test-Path $resultJson) { Get-Content $resultJson -Raw } else { '' }
+    Write-Host "[ci-selftest] app-host exit=$exitCode residual=$([bool]$residual) result=$json"
+    $shotOk = $false
+    if (Test-Path $shotPng) {
+      Add-Type -AssemblyName System.Drawing
+      $bmp = [System.Drawing.Bitmap]::FromFile($shotPng)
+      $colors = @{}
+      for ($x = 0; $x -lt $bmp.Width; $x += 40) {
+        for ($y = 0; $y -lt $bmp.Height; $y += 40) { $colors[$bmp.GetPixel($x, $y).ToArgb()] = 1 }
+      }
+      $shotOk = ($bmp.Width -gt 400) -and ($colors.Count -gt 8)
+      Write-Host "[ci-selftest] screenshot $($bmp.Width)x$($bmp.Height) colors=$($colors.Count) ok=$shotOk"
+      $bmp.Dispose()
+      Copy-Item $shotPng 'ci-smoke.png' -Force
+    }
+    # player.log must carry perf/fps diagnostics
+    $logOk = $false
+    $dataDir = Join-Path (Split-Path $pkgExe.FullName) 'data'
+    $playerLog = Join-Path $dataDir 'logs/player.log'
+    if (Test-Path $playerLog) {
+      $logText = Get-Content $playerLog -Raw
+      $logOk = ($logText -match 'perf fps=') -and ($logText -match 'firstFrameMs=')
+      Write-Host "[ci-selftest] player.log perf=$logOk bytes=$($logText.Length)"
+    } else { Write-Host "[ci-selftest] player.log missing at $playerLog" }
+    $results['app-host'] = [bool]($exitCode -eq 0 -and -not $residual -and $shotOk -and $logOk -and ($json -match '"ok": true'))
+  } catch { Write-Host "[ci-selftest] app-host error: $($_.Exception.Message)" }
+}
+Write-Host "[ci-selftest] app-host: $(if ($results['app-host']) {'PASS'} else {'FAIL'})"
+
+# --- 3) static identity / single kernel / keep data ---
+$pkg = Get-Content 'package.json' -Raw
+$ctl = Get-Content 'src/main/player/PlayerController.ts' -Raw
+$app = Get-Content 'src/renderer/App.tsx' -Raw
+$nsh = Get-Content 'build/installer.nsh' -Raw
+$identityOk = ($pkg -match '"productName": "tyt') -and ($pkg -match '"executableName": "tyt-player"') -and
+  ($app -match 'tyt') -and ($ctl -match "profile = 'ijkplayer'") -and
+  ($ctl -notmatch '(?i)exoplayer|shaka') -and ($pkg -notmatch 'hls\.js|mpegts') -and
+  ($nsh -match 'StrCmp \$R5 "data"') -and ($pkg -match '"deleteAppDataOnUninstall": false') -and
+  [bool]$nodePkg
+$separateExe = Get-ChildItem -Path 'release*' -Recurse -Filter 'ijkplayer-live.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+$results['identity'] = [bool]($identityOk -and -not $separateExe)
+Write-Host "[ci-selftest] identity/single-kernel/keep-data: $(if ($results['identity']) {'PASS'} else {'FAIL'}) separateExe=$([bool]$separateExe)"
+
+Write-Host '[ci-selftest] ===== SUMMARY ====='
+$allOk = $true
+foreach ($k in $results.Keys) {
+  Write-Host "[ci-selftest] $k`: $(if ($results[$k]) {'PASS'} else {'FAIL'})"
+  if (-not $results[$k]) { $allOk = $false }
+}
+if (-not $allOk) { Write-Host '[ci-selftest] OVERALL FAIL'; exit 1 }
+Write-Host '[ci-selftest] OVERALL PASS'
+exit 0

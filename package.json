@@ -1,0 +1,65 @@
+{
+  "name": "tyt-player",
+  "version": "1.0.0",
+  "private": true,
+  "description": "tyt万能播放器 - ijkplayer 内核万能播放器 (mp4/mkv/ts/m3u8 等)",
+  "type": "module",
+  "main": "dist/main.cjs",
+  "author": "tyt",
+  "license": "MIT",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.web.json",
+    "build:main": "node scripts/build-main.mjs",
+    "build:renderer": "vite build",
+    "build": "npm run build:main && npm run build:renderer",
+    "start": "electron .",
+    "pack": "npm run build && electron-builder --dir",
+    "dist": "npm run build && electron-builder --win nsis --publish never"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.1",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.7",
+    "@vitejs/plugin-react": "^4.7.0",
+    "electron": "^33.4.11",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.3",
+    "vite": "^6.4.3",
+    "vitest": "^3.2.4"
+  },
+  "dependencies": {
+    "koffi": "^2.9.0",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
+  },
+  "build": {
+    "appId": "com.tyt.player",
+    "productName": "tyt万能播放器",
+    "directories": { "output": "release" },
+    "files": ["dist/**", "resources/**", "package.json"],
+    "asarUnpack": ["resources/**", "node_modules/koffi/**"],
+    "compression": "maximum",
+    "fileAssociations": [
+      { "ext": ["mp4", "mkv", "avi", "mov", "flv", "ts", "m2ts", "wmv", "rmvb", "webm", "mpg", "mpeg", "m4v", "3gp", "mp3", "flac", "aac", "wav", "ogg", "m4a"],
+        "name": "tyt万能播放器媒体文件", "role": "Viewer" }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "executableName": "tyt-player",
+      "target": [{ "target": "nsis", "arch": ["x64"] }]
+    },
+    "nsis": {
+      "deleteAppDataOnUninstall": false,
+      "differentialPackage": false,
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "tyt万能播放器",
+      "artifactName": "tyt-player-Setup-${version}.${ext}",
+      "include": "build/installer.nsh"
+    }
+  }
+}

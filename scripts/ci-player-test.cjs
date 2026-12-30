@@ -1,0 +1,151 @@
+// CI ijkplayer addon test: load the PACKAGED ijkplayer-live.node in
+// the packaged Electron exe (ELECTRON_RUN_AS_NODE=1; the addon links
+// Electron node.lib and crashes under plain node.exe), init against
+// a real HWND, and play CI-generated local mp4/mkv/ts/mp3 samples.
+// Asserts: started + firstFrameMs, frames advance, position grows
+// from ~0, seekable+duration, pause freezes frames/position, seek
+// lands, 2x speed advances faster, audio-only mp3 starts and ends
+// (ended event, no replay), stop leaves no advancing frames.
+// CI has no GPU/sound: TYT_NULL_AUDIO=1 paces the audio clock;
+// hardware decode is NOT asserted here (real machine only).
+const path = require('node:path');
+console.log(`[ci-player] host execPath=${process.execPath} electron=${process.versions.electron || 'none'}`);
+if (/node\.exe$/i.test(process.execPath)) { console.error('[ci-player] refusing plain node.exe host'); process.exit(2); }
+const addonPath = process.env.CI_NODE;
+const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3 };
+if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3) {
+  console.error('CI_NODE/CI_MP4/CI_MKV/CI_TS/CI_MP3 missing'); process.exit(2);
+}
+process.env.PATH = `${path.dirname(addonPath)};${process.env.PATH || ''}`;
+
+let addon = null;
+const lines = [];
+const waiters = [];
+function onLine(line) {
+  console.log(`[ci-player] cb ${line}`);
+  lines.push(line);
+  for (let i = waiters.length - 1; i >= 0; i--) {
+    if (waiters[i].pred(line)) { const w = waiters.splice(i, 1)[0]; clearTimeout(w.timer); w.resolve(line); }
+  }
+}
+function waitFor(pred, ms, label, fromIndex = 0) {
+  const hit = lines.slice(fromIndex).find(pred);
+  if (hit) return Promise.resolve(hit);
+  return new Promise((resolve, reject) => {
+    const w = { pred, resolve, timer: setTimeout(() => {
+      const i = waiters.indexOf(w); if (i >= 0) waiters.splice(i, 1);
+      reject(new Error(`timeout ${label}`));
+    }, ms) };
+    waiters.push(w);
+  });
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function parseKv(line) {
+  const o = {};
+  for (const m of line.matchAll(/(\w+)=(-?[\d.]+|nan)/g)) o[m[1]] = Number(m[2]);
+  return o;
+}
+const lastPerf = () => {
+  for (let i = lines.length - 1; i >= 0; i--) if (lines[i].startsWith('perf ')) return parseKv(lines[i]);
+  return null;
+};
+async function waitPerf(pred, ms, label) {
+  const t0 = Date.now();
+  for (;;) {
+    const p = lastPerf();
+    if (p && pred(p)) return p;
+    if (Date.now() - t0 > ms) throw new Error(`timeout ${label} lastPerf=${JSON.stringify(p)}`);
+    await sleep(200);
+  }
+}
+function assert(cond, msg) { if (!cond) throw new Error(msg); }
+
+async function main() {
+  const hwnd = Number(process.env.CI_HWND || 0);
+  assert(hwnd, 'CI_HWND missing');
+  addon = require(addonPath);
+  console.log(`[ci-player] addon keys=${Object.keys(addon).join(',')}`);
+  for (const fn of ['init', 'load', 'pause', 'speed', 'aspect', 'subtitle', 'seek', 'position', 'mute', 'volume', 'stop', 'dispose'])
+    assert(typeof addon[fn] === 'function', `export ${fn} missing`);
+  addon.init(hwnd, false, onLine);
+  addon.rect(0, 0, 800, 450);
+  addon.mute(false); addon.volume(0.8); addon.speed(1); addon.aspect(0);
+  addon.subtitle('CI 字幕测试');
+
+  // --- mp4: start from 0, advance, seekable ---
+  let mark = lines.length;
+  const t0 = Date.now();
+  addon.load(files.mp4, 'ijkplayer', 0, '');
+  const started = await waitFor((l) => l.startsWith('started '), 20000, 'mp4 started', mark);
+  assert(/firstFrameMs=\d+/.test(started), `firstFrameMs missing: ${started}`);
+  console.log(`[ci-player] mp4 started in ${Date.now() - t0}ms: ${started}`);
+  const si = await waitFor((l) => l.startsWith('seekinfo '), 10000, 'mp4 seekinfo', mark);
+  assert(/seekable=1/.test(si) && Number(/duration=([\d.]+)/.exec(si)[1]) > 10, `mp4 seekinfo ${si}`);
+  let perf = await waitPerf((p) => p.frames >= 30 && p.pos >= 1, 20000, 'mp4 advance');
+  assert(perf.pos < 6, `mp4 position should start near 0, pos=${perf.pos}`);
+  assert(perf.fps >= 10, `mp4 fps=${perf.fps}`);
+  console.log(`[ci-player] mp4 advance PASS frames=${perf.frames} pos=${perf.pos} fps=${perf.fps} drops=${perf.drops} hwdec-logged`);
+
+  // --- pause freezes ---
+  addon.pause(true);
+  await sleep(800);
+  const posA = addon.position().position;
+  const framesA = (lastPerf() || {}).frames || 0;
+  await sleep(2200);
+  const posB = addon.position().position;
+  const framesB = (lastPerf() || {}).frames || 0;
+  assert(Math.abs(posB - posA) <= 0.35, `pause position moved ${posA}->${posB}`);
+  assert(framesB - framesA <= 3, `pause frames advanced ${framesA}->${framesB}`);
+  console.log(`[ci-player] pause freeze PASS pos=${posA.toFixed(2)}->${posB.toFixed(2)} frames=${framesA}->${framesB}`);
+  addon.pause(false);
+
+  // --- seek lands ---
+  assert(addon.seek(8) === true, 'seek(8) rejected');
+  perf = await waitPerf((p) => p.pos >= 6.5 && p.pos <= 11 && p.frames >= 10, 20000, 'seek land');
+  console.log(`[ci-player] seek PASS pos=${perf.pos}`);
+
+  // --- mute toggle + 2x speed ---
+  addon.mute(true); await sleep(300); addon.mute(false);
+  addon.speed(2);
+  await sleep(500);
+  const s1 = addon.position().position; const w1 = Date.now();
+  await sleep(2500);
+  const s2 = addon.position().position; const rate = (s2 - s1) / ((Date.now() - w1) / 1000);
+  assert(rate > 1.5, `2x speed rate=${rate.toFixed(2)}`);
+  console.log(`[ci-player] speed 2x PASS rate=${rate.toFixed(2)}`);
+  addon.speed(1);
+
+  // --- mkv + ts switch ---
+  for (const kind of ['mkv', 'ts']) {
+    mark = lines.length;
+    addon.load(files[kind], 'ijkplayer', 0, '');
+    await waitFor((l) => l.startsWith('started '), 20000, `${kind} started`, mark);
+    perf = await waitPerf((p) => p.frames >= 20, 20000, `${kind} advance`);
+    console.log(`[ci-player] ${kind} PASS frames=${perf.frames} pos=${perf.pos} fps=${perf.fps}`);
+  }
+
+  // --- mp3 audio-only + ended (no replay) ---
+  mark = lines.length;
+  addon.load(files.mp3, 'ijkplayer', 0, '');
+  const aStarted = await waitFor((l) => l.startsWith('started 0x0'), 20000, 'mp3 started', mark);
+  console.log(`[ci-player] mp3 audio-only PASS ${aStarted}`);
+  await waitFor((l) => l.startsWith('ended '), 30000, 'mp3 ended', mark);
+  console.log('[ci-player] mp3 ended PASS (no replay loop)');
+
+  // --- stop: no residual advance ---
+  addon.load(files.mp4, 'ijkplayer', 0, '');
+  await waitPerf((p) => p.frames >= 20, 20000, 'mp4 restart');
+  addon.stop();
+  await sleep(600);
+  const f1 = (lastPerf() || {}).frames || 0;
+  await sleep(2200);
+  const f2 = (lastPerf() || {}).frames || 0;
+  assert(f2 - f1 <= 3, `frames advanced after stop ${f1}->${f2}`);
+  console.log(`[ci-player] stop PASS frames=${f1}->${f2}`);
+  addon.dispose();
+  console.log('[ci-player] ALL PASS');
+}
+
+const killer = setTimeout(() => { console.error('[ci-player] global timeout'); process.exit(2); }, 240000);
+main().then(() => { clearTimeout(killer); process.exit(0); })
+  .catch((e) => { console.error(`[ci-player] FAIL ${e && e.message}`); try { addon && addon.dispose(); } catch { /* ignore */ } process.exit(1); });

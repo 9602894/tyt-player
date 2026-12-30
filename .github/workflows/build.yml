@@ -1,0 +1,107 @@
+name: Build tyt万能播放器
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version (Beijing time + commit)
+        id: ver
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $base = $pkg.version
+          $bj = (Get-Date).ToUniversalTime().AddHours(8)
+          $stamp = $bj.ToString('yyyy-MM-dd-HH-mm-ss')
+          $sha = "${{ github.sha }}"
+          $short = $sha.Substring(0, 6)
+          $full = "$base-$stamp-$short"
+          "base=$base" >> $env:GITHUB_OUTPUT
+          "stamp=$stamp" >> $env:GITHUB_OUTPUT
+          "short=$short" >> $env:GITHUB_OUTPUT
+          "full=$full" >> $env:GITHUB_OUTPUT
+          "tag=v$full" >> $env:GITHUB_OUTPUT
+          $pkg.version = $full
+          $pkg | ConvertTo-Json -Depth 32 | Set-Content package.json -Encoding utf8
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm run test
+
+      - name: Build ijkplayer native addon (in-process .node)
+        shell: pwsh
+        run: |
+          ./native/ijkplayer/build.ps1
+          if (-not (Test-Path "resources/ijkplayer/ijkplayer-live.node")) { throw "ijkplayer-live.node missing" }
+          if (Test-Path "resources/ijkplayer/ijkplayer-live.exe") { throw "separate player exe must not exist" }
+
+      - name: Build app
+        env:
+          VITE_BUILD_SHA: ${{ github.sha }}
+          BUILD_SHA: ${{ github.sha }}
+        run: npm run build
+
+      - name: Package NSIS installer
+        run: npx electron-builder --win nsis --publish never
+
+      - name: CI self-test gate (packaged app + native playback)
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./scripts/ci-selftest.ps1
+
+      - name: List release dir
+        shell: pwsh
+        run: Get-ChildItem release -File | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tyt-player-${{ steps.ver.outputs.full }}
+          path: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
+            ci-smoke.png
+
+      - name: Upload to GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: tyt万能播放器 ${{ steps.ver.outputs.base }} · ${{ steps.ver.outputs.stamp }}
+          body: |
+            ## tyt万能播放器 ${{ steps.ver.outputs.base }} · ${{ steps.ver.outputs.stamp }}
+
+            > 北京时间：`${{ steps.ver.outputs.stamp }}`（UTC+8）
+            > 提交者：`${{ github.actor }}`
+            > Commit：`${{ github.sha }}`（前6位 `${{ steps.ver.outputs.short }}`）
+
+            内核：ijkplayer（程序内 libav 管线，硬解优先；Windows 无官方 ijkplayer 内核）。
+            下载：`tyt-player-Setup-${{ steps.ver.outputs.full }}.exe`
+          files: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
+          draft: false
+          prerelease: false
+          make_latest: true
