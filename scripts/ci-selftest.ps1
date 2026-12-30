@@ -40,6 +40,12 @@ $bigmp4 = Join-Path $env:TEMP 'ci-sample-big.mp4'
 # (3724 seeks, openMs=24670 cold). use_mfra_for must stop the
 # scan and tfra duration must replace first-fragment duration.
 $fragmp4 = Join-Path $env:TEMP 'ci-sample-frag.mp4'
+# Fragmented MP4 WITHOUT mfra (skip_trailer drops it): user
+# 2026-12-30 18:20 shape (frag=1 mfra=0 openMs=36281
+# seekCount=3606). Non-seekable-at-open must stop the scan,
+# estimated duration must replace first-fragment duration,
+# splice seek must land (libav seek silently clamps to 0).
+$fragnomfra = Join-Path $env:TEMP 'ci-sample-frag-nomfra.mp4'
 # Long Chinese+Japanese filename (user 2026-12-30 打不开 log shape):
 # extension sits past char 80; must still open and play.
 $longName = Join-Path $env:TEMP 'TEST-001 一个很长很长的中文标题用来测试长文件名打开问题继续加长直到超过八十个字符仍然没有结束 - さくらみこ.mp4'
@@ -52,8 +58,9 @@ if (Test-Path $ffExe) {
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=880:duration=6' -c:a flac $flac
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=30:size=1280x720:rate=30' -f lavfi -i 'sine=frequency=440:duration=30' -c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p -g 30 -c:a aac -shortest $bigmp4
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=60:size=640x360:rate=30' -f lavfi -i 'sine=frequency=440:duration=60' -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 30 -c:a aac -movflags frag_keyframe+empty_moov+default_base_moof -frag_duration 1000000 $fragmp4
+  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=60:size=640x360:rate=30' -f lavfi -i 'sine=frequency=440:duration=60' -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 30 -c:a aac -movflags frag_keyframe+empty_moov+default_base_moof+skip_trailer -frag_duration 1000000 $fragnomfra
   if (Test-Path $mp4) { Copy-Item $mp4 $dat -Force; Copy-Item $mp4 $longName -Force }
-  $samplesOk = (Test-Path $mp4) -and (Test-Path $mkv) -and (Test-Path $ts) -and (Test-Path $mp3) -and (Test-Path $avi) -and (Test-Path $flac) -and (Test-Path $dat) -and (Test-Path $longName) -and (Test-Path $bigmp4) -and (Test-Path $fragmp4)
+  $samplesOk = (Test-Path $mp4) -and (Test-Path $mkv) -and (Test-Path $ts) -and (Test-Path $mp3) -and (Test-Path $avi) -and (Test-Path $flac) -and (Test-Path $dat) -and (Test-Path $longName) -and (Test-Path $bigmp4) -and (Test-Path $fragmp4) -and (Test-Path $fragnomfra)
 }
 Write-Host "[ci-selftest] samples ok=$samplesOk"
 $results['samples'] = [bool]$samplesOk
@@ -84,6 +91,7 @@ if ($pkgExe -and $nodePkg -and $samplesOk) {
     $psi.EnvironmentVariables['CI_LONGNAME'] = $longName
     $psi.EnvironmentVariables['CI_BIGMP4'] = $bigmp4
     $psi.EnvironmentVariables['CI_FRAGMP4'] = $fragmp4
+    $psi.EnvironmentVariables['CI_FRAGNOMFRA'] = $fragnomfra
     $psi.EnvironmentVariables['CI_HWND'] = [string]$form.Handle
     $lp = [System.Diagnostics.Process]::Start($psi)
     $outTask = $lp.StandardOutput.ReadToEndAsync()

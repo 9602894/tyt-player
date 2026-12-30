@@ -193,6 +193,36 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(ci).toContain('fragmp4 seekCount=');
     expect(ci).toContain('moovOff + moovSize >= bigSize - 4096');
   });
+  it('fragmented mp4 without mfra: no scan, estimate, splice seek, index cache (user 18:20 36s)', () => {
+    const native = read('native/ijkplayer/ijkplayer_live.cpp');
+    const ci = read('scripts/ci-player-test.cjs');
+    const ps1 = read('scripts/ci-selftest.ps1');
+    const ctl = read('src/main/player/PlayerController.ts');
+    // Non-seekable during open+probe stops the moof scan
+    // (use_mfra_for / max_index_size proven ineffective
+    // without mfra); seekable restored after find_stream_info.
+    expect(native).toContain('pb->seekable=st.fragNoMfra()?0:AVIO_SEEKABLE_NORMAL;');
+    expect(native).toContain('lavioPb->seekable=AVIO_SEEKABLE_NORMAL;');
+    // Seek is splice-reopen, never avformat_seek_file (clamps
+    // to fragment 1 silently in this mode).
+    expect(native).toContain('resolveFragSeek(st,seekSec)');
+    expect(native).toContain('seek target=%.3f splice base=%.3f');
+    expect(native).toContain('splice resolve failed, from start');
+    // Duration estimate (mvhd/head bitrate) + background
+    // throttled index + data-dir cache keyed path+size+mtime.
+    expect(native).toContain('estimateFragDuration(st);');
+    expect(native).toContain('startFragIndexer(lavio);');
+    expect(native).toContain('THREAD_PRIORITY_BELOW_NORMAL');
+    expect(native).toContain('frag index cache hit entries=');
+    expect(native).toContain('TYTFRAG1');
+    expect(ctl).toContain('userDataDir()');
+    // CI no-mfra sample gates seek collapse, estimate
+    // duration, splice seek landing, ended, cache hit.
+    expect(ps1).toContain('skip_trailer');
+    expect(ps1).toContain('CI_FRAGNOMFRA');
+    expect(ci).toContain('fragnomfra seekCount=');
+    expect(ci).toContain('frag index cache hit');
+  });
   it('保活 button after every 清空, main-process prune + persist', () => {
     const app = read('src/renderer/App.tsx');
     const main = read('src/main/index.ts');

@@ -109,7 +109,7 @@ static std::mutex g_proxyMtx; static std::string g_proxyUrl;
 // stream-relative for the relay, whose controller adds the base).
 static std::atomic<double> g_posSec{-1}, g_durSec{-1};
 static std::atomic<int> g_seekable{0};
-static std::mutex g_curMtx; static std::string g_curUrl, g_curProfile;
+static std::mutex g_curMtx; static std::string g_curUrl, g_curProfile, g_cacheDir;
 static std::mutex g_mtx; static RECT g_rect{0,0,640,360};
 static napi_threadsafe_function g_tsfn=nullptr; static std::mutex g_tsfnMtx;
 static void callJs(napi_env env,napi_value cb,void*,void* data){
@@ -694,6 +694,47 @@ struct LocalAvioState{
   bool hasMfra=false;
   int64_t mfraOff=-1, mfraSize=0;
   double fragDurSec=-1;
+  // Fragmented WITHOUT mfra (user 2026-12-30 18:20: 1.76GB,
+  // frag=1 mfra=0, openMs=36281, seekCount=3606, hot 113ms):
+  // use_mfra_for unconditional does nothing without mfra (local
+  // proof 121 real seeks either way) and max_index_size does
+  // not stop the walk (1551 seeks at cap 4096 and at 0). What
+  // stops the scan is presenting the AVIO as non-seekable
+  // during open (local proof: 2 seeks, 0 real, first frame
+  // from fragment 1) -- VLC's own mp4 demuxer likewise parses
+  // fragments lazily instead of indexing the whole file up
+  // front; mpv via lavf has the same scan we had. Restoring
+  // seekable afterwards is NOT enough: avformat_seek_file
+  // then silently clamps to fragment 1 (returns 0, lands at
+  // pts 0 -- local proof), and avio_seek+avformat_flush does
+  // not reset mov fragment state either. So seek on this
+  // shape is ours: reopen with a splice AVIO presenting
+  // [ftyp..first moof) + [target moof..EOF), which the
+  // demuxer reads as a fragmented stream starting at the
+  // target fragment with absolute tfdt timestamps (local
+  // proof: splice at moof#100 -> first audio pts 100.05s;
+  // DASH sidx shape likewise; EOF clean at last fragment).
+  // Duration: mvhd if set, else bytes/sec from the first
+  // fragments in the prefetched head (estimate), corrected
+  // to exact by a throttled background box-walk index that
+  // is cached in the data dir (path+size+mtime) so the
+  // second open has exact duration + seek map immediately.
+  int64_t firstMoofOff=-1;
+  int64_t spliceOff=0;      // file offset of target moof, 0=none
+  double spliceBaseSec=-1;  // tfdt time of the splice moof
+  double fragIntervalSec=0; // avg fragment duration (estimate)
+  double mvhdDurSec=-1;
+  bool fragDurExact=false;
+  int64_t mtime=0;          // FILETIME ticks, cache validation
+  std::string pathUtf8, cacheDir;
+  std::vector<std::pair<int,int64_t>> timescales;
+  bool fragNoMfra() const { return fragmented&&!hasMfra; }
+  int64_t virtualSize() const {
+    return spliceOff>0&&firstMoofOff>=0
+      ? firstMoofOff+(size-spliceOff) : size; }
+  int64_t virtualToFile(int64_t v) const {
+    return spliceOff>0&&firstMoofOff>=0&&v>=firstMoofOff
+      ? spliceOff+(v-firstMoofOff) : v; }
   std::string boxList; // "ftyp@0+24,moov@24+1114,moof@..+.."
   int64_t prefetchBytes=0;    // initial head+moov prefetch
   int64_t prefetchMs=0;
@@ -841,7 +882,16 @@ static void collectTimescales(LocalAvioState& st,int64_t off,int64_t end,
     uint8_t body[32];
     int bodyLen=(int)std::min<int64_t>(32,boxEnd-off-hdrLen);
     bool haveBody=bodyLen>=4&&readLocalAt(st,off+hdrLen,body,bodyLen);
-    if(haveBody&&!strcmp(type,"tkhd")){
+    if(haveBody&&!strcmp(type,"mvhd")){
+      int ver=body[0];
+      int tsOff=4+(ver==1?16:8);
+      int durLen=ver==1?8:4;
+      if(bodyLen>=tsOff+4+durLen){
+        int64_t ts=be32at(body+tsOff);
+        uint64_t dur=ver==1?be64at(body+tsOff+4):be32at(body+tsOff+4);
+        if(ts>0&&dur>0)st.mvhdDurSec=(double)dur/(double)ts;
+      }
+    }else if(haveBody&&!strcmp(type,"tkhd")){
       int ver=body[0];
       int idOff=4+(ver==1?16:8);
       if(bodyLen>=idOff+4)curTrack=(int)be32at(body+idOff);
@@ -915,6 +965,428 @@ static void parseMfraDuration(LocalAvioState& st){
     off+=boxSize;
   }
 }
+
+// tfdt time (seconds, earliest traf) of one moof held in buf.
+// -1 when no traf/tfdt with a known timescale. Bounds-checked:
+// candidate moofs found by signature scan in mdat payload must
+// fail here, not read out of range.
+static double parseMoofTime(const uint8_t* buf,int64_t len,
+                            const std::vector<std::pair<int,int64_t>>& scales){
+  if(len<16||memcmp(buf+4,"moof",4))return -1;
+  double best=-1;
+  int64_t off=8;
+  for(int iter=0;iter<32&&off+8<=len;iter++){
+    uint32_t sz32=be32at(buf+off); int hdrLen=8; int64_t boxSize=0;
+    if(sz32==1){ if(off+16>len)break; hdrLen=16; boxSize=(int64_t)be64at(buf+off+8); }
+    else if(sz32==0)boxSize=len-off;
+    else boxSize=sz32;
+    if(boxSize<hdrLen||off+boxSize>len+8)break;
+    int64_t boxEnd=std::min(len,off+boxSize);
+    if(!memcmp(buf+off+4,"traf",4)){
+      int trackId=-1; uint64_t tfdt=0; bool haveTfdt=false;
+      int64_t toff=off+hdrLen;
+      for(int t=0;t<32&&toff+8<=boxEnd;t++){
+        uint32_t tsz=be32at(buf+toff); int thl=8; int64_t tbox=0;
+        if(tsz==1){ if(toff+16>boxEnd)break; thl=16; tbox=(int64_t)be64at(buf+toff+8); }
+        else if(tsz==0)tbox=boxEnd-toff;
+        else tbox=tsz;
+        if(tbox<thl||toff+tbox>boxEnd+8)break;
+        const uint8_t* body=buf+toff+thl;
+        int64_t bodyLen=std::min(boxEnd,toff+tbox)-toff-thl;
+        if(!memcmp(buf+toff+4,"tfhd",4)&&bodyLen>=8)
+          trackId=(int)be32at(body+4);
+        else if(!memcmp(buf+toff+4,"tfdt",4)&&bodyLen>=8){
+          int ver=body[0];
+          if(ver==1&&bodyLen>=12){ tfdt=be64at(body+4); haveTfdt=true; }
+          else if(ver==0){ tfdt=be32at(body+4); haveTfdt=true; }
+        }
+        if(toff+tbox<=toff)break;
+        toff+=tbox;
+      }
+      if(haveTfdt&&trackId>=0){
+        for(auto& sc:scales){
+          if(sc.first!=trackId||sc.second<=0)continue;
+          double t=(double)tfdt/(double)sc.second;
+          if(t>=0&&t<7.0*24*3600&&(best<0||t<best))best=t;
+        }
+      }
+    }
+    if(off+boxSize<=off)break;
+    off+=boxSize;
+  }
+  return best;
+}
+// Read one moof at file offset and return its tfdt time.
+static double moofTimeAt(LocalAvioState& st,int64_t moofOff,int64_t moofSize){
+  int64_t want=std::min<int64_t>(moofSize,256*1024);
+  if(want<16||moofOff<0||moofOff+want>st.size)return -1;
+  std::vector<uint8_t> buf((size_t)want);
+  if(!readLocalAt(st,moofOff,buf.data(),(int)want))return -1;
+  return parseMoofTime(buf.data(),want,st.timescales);
+}
+// Initial duration for fragmented-no-mfra: mvhd when the muxer
+// set it, else bytes/sec over the first fragments inside the
+// prefetched head (walk stops at 8MB / 128 moofs, all warm).
+// VBR makes this an estimate; the background index corrects
+// g_durSec to exact and the cache makes it exact next open.
+static void estimateFragDuration(LocalAvioState& st){
+  if(st.moovOff>=0&&st.moovSize>0&&st.moovSize<=8*1024*1024)
+    collectTimescales(st,st.moovOff,st.moovOff+st.moovSize,0,-1,st.timescales);
+  double estDur=-1;
+  if(st.firstMoofOff<0)return;
+  // Box-header walk only (mdat jumped by size): 64MB reach so
+  // even multi-MB fragments yield a second tfdt; stops early
+  // once 2+ moofs are inside the warm head range.
+  int64_t limit=std::min(st.size,st.firstMoofOff+64*1024*1024);
+  int64_t off=st.firstMoofOff;
+  double firstT=-1,lastT=-1; int64_t firstOff=-1,lastOff=-1; int moofs=0;
+  for(int iter=0;iter<4096&&off+8<=limit;iter++){
+    int64_t boxSize=0; char type[5]; int hdrLen=8;
+    if(!readBoxHdr(st,off,st.size,boxSize,type,hdrLen))break;
+    if(!strcmp(type,"moof")){
+      double t=moofTimeAt(st,off,boxSize);
+      if(t>=0){
+        if(firstT<0){firstT=t;firstOff=off;}
+        lastT=t;lastOff=off;moofs++;
+        if(moofs>=128)break;
+        if(moofs>=2&&off>st.firstMoofOff+8*1024*1024)break;
+      }
+    }
+    if(off+boxSize<=off)break;
+    off+=boxSize;
+  }
+  if(moofs>=2&&lastT>firstT&&lastOff>firstOff){
+    double bps=(double)(lastOff-firstOff)/(lastT-firstT);
+    st.fragIntervalSec=(lastT-firstT)/(moofs-1);
+    if(bps>0)estDur=firstT+(double)(st.size-firstOff)/bps;
+  }
+  // mvhd wins when plausible vs the bitrate estimate (some
+  // muxers write a bogus mvhd); estimate otherwise.
+  if(st.mvhdDurSec>0&&(estDur<=0||st.mvhdDurSec>estDur*0.5))
+    st.fragDurSec=st.mvhdDurSec;
+  else if(estDur>0)st.fragDurSec=estDur;
+}
+// --- Background fragment index + on-disk cache ---
+// One current file at a time (single player). Entries are
+// (tfdt seconds, moof file offset). The walk reads only box
+// headers + moof heads on its own handle, below-normal
+// priority, throttled; partial entries already serve seeks
+// that land inside the walked range, estimate+sync-scan
+// serves the rest. Cache file lives in the data dir
+// (uninstall keeps it with history/remarks) keyed by
+// path+size+mtime, so a replaced file never reuses an index.
+struct FragIndexState{
+  std::mutex m;
+  std::string key;
+  std::vector<std::pair<double,int64_t>> entries;
+  int64_t nextOff=-1;
+  double exactDur=-1;
+  bool complete=false, running=false;
+  long long token=0;
+};
+static FragIndexState g_fragIdx;
+static std::string fragIndexKey(const LocalAvioState& st){
+  char b[64];snprintf(b,sizeof b,"|%lld|%lld",(long long)st.size,(long long)st.mtime);
+  return st.pathUtf8+b;
+}
+static std::wstring utf8ToWide(const std::string& u){
+  int n=MultiByteToWideChar(CP_UTF8,0,u.c_str(),-1,nullptr,0);
+  if(n<=0)return std::wstring();
+  std::wstring w((size_t)n,L'\0');
+  MultiByteToWideChar(CP_UTF8,0,u.c_str(),-1,w.data(),n);
+  w.resize((size_t)n-1); return w;
+}
+static std::wstring fragCachePath(const LocalAvioState& st){
+  if(st.cacheDir.empty())return std::wstring();
+  uint64_t h=1469598103934665603ULL;
+  for(unsigned char c:st.pathUtf8){ h^=c; h*=1099511628211ULL; }
+  char name[40];snprintf(name,sizeof name,"\\frag-index\\%016llx.idx",(unsigned long long)h);
+  return utf8ToWide(st.cacheDir+name);
+}
+static bool loadFragCache(LocalAvioState& st){
+  std::wstring wp=fragCachePath(st);
+  if(wp.empty())return false;
+  HANDLE h=CreateFileW(wp.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,
+                       OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+  if(h==INVALID_HANDLE_VALUE)return false;
+  LARGE_INTEGER sz; int64_t fsz=GetFileSizeEx(h,&sz)?(int64_t)sz.QuadPart:0;
+  std::vector<uint8_t> buf;
+  bool ok=false;
+  if(fsz>=32&&fsz<=64*1024*1024){
+    buf.resize((size_t)fsz); DWORD got=0;
+    ok=ReadFile(h,buf.data(),(DWORD)fsz,&got,nullptr)&&got==(DWORD)fsz;
+  }
+  CloseHandle(h);
+  if(!ok||memcmp(buf.data(),"TYTFRAG1",8))return false;
+  int64_t off=8;
+  auto rd64=[&]()->int64_t{ int64_t v=0; if(off+8<=fsz)memcpy(&v,buf.data()+off,8); off+=8; return v; };
+  int64_t csize=rd64(), cmtime=rd64();
+  double exactDur; { int64_t bits=rd64(); memcpy(&exactDur,&bits,8); }
+  int64_t pathLen=rd64();
+  if(csize!=st.size||cmtime!=st.mtime||pathLen<0||pathLen>65536||
+     off+pathLen+8>fsz)return false;
+  if(st.pathUtf8.compare(0,std::string::npos,(const char*)buf.data()+off,(size_t)pathLen))return false;
+  off+=pathLen;
+  int64_t count=rd64();
+  if(count<0||count>1000000||off+count*16>fsz||exactDur<=0)return false;
+  std::vector<std::pair<double,int64_t>> entries;
+  entries.reserve((size_t)count);
+  for(int64_t i=0;i<count;i++){
+    double t; int64_t bits=rd64(); memcpy(&t,&bits,8);
+    int64_t o=rd64();
+    if(t<0||o<0||o>=st.size)return false;
+    if(!entries.empty()&&(t<entries.back().first||o<=entries.back().second))return false;
+    entries.push_back({t,o});
+  }
+  {
+    std::lock_guard<std::mutex>lk(g_fragIdx.m);
+    g_fragIdx.key=fragIndexKey(st);
+    g_fragIdx.entries=entries;
+    g_fragIdx.nextOff=st.size;
+    g_fragIdx.exactDur=exactDur;
+    g_fragIdx.complete=true;
+  }
+  st.fragDurSec=exactDur; st.fragDurExact=true;
+  char b[192];snprintf(b,sizeof b,"frag index cache hit entries=%lld dur=%.3f",
+    (long long)count,exactDur);out(b);
+  return true;
+}
+static void saveFragCache(const std::string& cacheDir,const std::string& path,
+                          int64_t size,int64_t mtime,double exactDur,
+                          const std::vector<std::pair<double,int64_t>>& entries){
+  if(cacheDir.empty()||entries.empty())return;
+  LocalAvioState tmp; tmp.cacheDir=cacheDir; tmp.pathUtf8=path;
+  std::wstring wp=fragCachePath(tmp);
+  if(wp.empty())return;
+  std::wstring dir=utf8ToWide(cacheDir+"\\frag-index");
+  CreateDirectoryW(dir.c_str(),nullptr);
+  std::wstring wtmp=wp+L".tmp";
+  HANDLE h=CreateFileW(wtmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL,nullptr);
+  if(h==INVALID_HANDLE_VALUE)return;
+  std::vector<uint8_t> buf;
+  auto put=[&](const void* p,size_t n){ const uint8_t* c=(const uint8_t*)p; buf.insert(buf.end(),c,c+n); };
+  auto put64=[&](int64_t v){ put(&v,8); };
+  put("TYTFRAG1",8); put64(size); put64(mtime);
+  { int64_t bits; memcpy(&bits,&exactDur,8); put64(bits); }
+  put64((int64_t)path.size()); put(path.data(),path.size());
+  put64((int64_t)entries.size());
+  for(auto& e:entries){ int64_t bits; memcpy(&bits,&e.first,8); put64(bits); put64(e.second); }
+  DWORD wrote=0;
+  bool ok=WriteFile(h,buf.data(),(DWORD)buf.size(),&wrote,nullptr)&&wrote==buf.size();
+  CloseHandle(h);
+  if(ok)MoveFileExW(wtmp.c_str(),wp.c_str(),MOVEFILE_REPLACE_EXISTING);
+  else DeleteFileW(wtmp.c_str());
+}
+static void startFragIndexer(const LocalAvioState& st){
+  if(!st.fragNoMfra()||st.firstMoofOff<0||st.pathUtf8.empty())return;
+  std::string key=fragIndexKey(st);
+  long long token=0; int64_t startOff=st.firstMoofOff;
+  {
+    std::lock_guard<std::mutex>lk(g_fragIdx.m);
+    if(g_fragIdx.key==key){
+      if(g_fragIdx.complete||g_fragIdx.running)return;
+      startOff=g_fragIdx.nextOff>0?g_fragIdx.nextOff:st.firstMoofOff;
+    }else{
+      g_fragIdx.key=key; g_fragIdx.entries.clear();
+      g_fragIdx.nextOff=startOff; g_fragIdx.exactDur=-1;
+      g_fragIdx.complete=false;
+    }
+    g_fragIdx.running=true;
+    token=++g_fragIdx.token;
+  }
+  std::string path=st.pathUtf8, cacheDir=st.cacheDir;
+  int64_t size=st.size, mtime=st.mtime;
+  auto scales=st.timescales;
+  double intervalEst=st.fragIntervalSec;
+  std::thread([key,token,startOff,path,cacheDir,size,mtime,scales,intervalEst]{
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+    auto t0=av_gettime();
+    std::wstring wp=utf8ToWide(path);
+    HANDLE h=CreateFileW(wp.c_str(),GENERIC_READ,
+      FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL|FILE_FLAG_RANDOM_ACCESS,nullptr);
+    if(h==INVALID_HANDLE_VALUE){
+      std::lock_guard<std::mutex>lk(g_fragIdx.m);
+      if(g_fragIdx.token==token)g_fragIdx.running=false;
+      return;
+    }
+    auto readAt=[&](int64_t off,uint8_t* buf,int n)->bool{
+      LARGE_INTEGER d; d.QuadPart=off;
+      if(!SetFilePointerEx(h,d,nullptr,FILE_BEGIN))return false;
+      DWORD got=0;
+      return ReadFile(h,buf,(DWORD)n,&got,nullptr)&&got==(DWORD)n;
+    };
+    int64_t off=startOff; long long boxes=0; bool aborted=false;
+    std::vector<std::pair<double,int64_t>> batch;
+    while(off+8<=size){
+      { std::lock_guard<std::mutex>lk(g_fragIdx.m);
+        if(g_fragIdx.token!=token||g_fragIdx.key!=key){aborted=true;break;} }
+      if(g_quit.load()){aborted=true;break;}
+      uint8_t hdr[16];
+      if(!readAt(off,hdr,16))break;
+      uint32_t sz32=be32at(hdr); int hdrLen=8; int64_t boxSize=0;
+      if(sz32==1){ hdrLen=16; boxSize=(int64_t)be64at(hdr+8); }
+      else if(sz32==0)boxSize=size-off;
+      else boxSize=sz32;
+      char type[5]; memcpy(type,hdr+4,4); type[4]=0;
+      if(boxSize<hdrLen||off+boxSize>size+8)break;
+      if(!strcmp(type,"moof")){
+        int64_t want=std::min<int64_t>(boxSize,256*1024);
+        std::vector<uint8_t> buf((size_t)want);
+        double t=readAt(off,buf.data(),(int)want)
+          ? parseMoofTime(buf.data(),want,scales) : -1;
+        if(t>=0)batch.push_back({t,off});
+      }else if(strcmp(type,"mdat")&&strcmp(type,"free")&&strcmp(type,"styp")&&
+               strcmp(type,"sidx")&&strcmp(type,"mfra")&&strcmp(type,"uuid")&&
+               strcmp(type,"skip")&&strcmp(type,"wide")){
+        break; // not a fragment sequence anymore: stop, keep partial
+      }
+      off+=boxSize; boxes++;
+      if(batch.size()>=32||boxes%256==0){
+        std::lock_guard<std::mutex>lk(g_fragIdx.m);
+        if(g_fragIdx.token==token&&g_fragIdx.key==key){
+          for(auto& e:batch)
+            if(g_fragIdx.entries.empty()||e.second>g_fragIdx.entries.back().second)
+              g_fragIdx.entries.push_back(e);
+          g_fragIdx.nextOff=off;
+        }
+        batch.clear();
+      }
+      // Throttle: indexing must never drag playback. Cold
+      // header faults dominate anyway; this caps CPU/IO burst
+      // rate on warm disks.
+      if(boxes%8==0)Sleep(1);
+    }
+    CloseHandle(h);
+    std::vector<std::pair<double,int64_t>> entries;
+    double exactDur=-1; bool done=false;
+    {
+      std::lock_guard<std::mutex>lk(g_fragIdx.m);
+      if(g_fragIdx.token==token&&g_fragIdx.key==key){
+        for(auto& e:batch)
+          if(g_fragIdx.entries.empty()||e.second>g_fragIdx.entries.back().second)
+            g_fragIdx.entries.push_back(e);
+        g_fragIdx.nextOff=off;
+        g_fragIdx.running=false;
+        if(!aborted&&off+8>size&&!g_fragIdx.entries.empty()){
+          entries=g_fragIdx.entries;
+          double lastT=entries.back().first;
+          double interval=intervalEst;
+          if(entries.size()>=2){
+            size_t n=std::min<size_t>(entries.size()-1,10);
+            interval=(lastT-entries[entries.size()-1-n].first)/(double)n;
+          }
+          exactDur=lastT+(interval>0?interval:0);
+          g_fragIdx.exactDur=exactDur;
+          g_fragIdx.complete=true;
+          done=true;
+        }
+      }
+    }
+    if(done){
+      saveFragCache(cacheDir,path,size,mtime,exactDur,entries);
+      bool current=false;
+      { std::lock_guard<std::mutex>lk(g_curMtx); current=(g_curUrl==path); }
+      if(current)g_durSec=exactDur;
+      char b[256];snprintf(b,sizeof b,
+        "frag index done entries=%zu dur=%.3f ms=%lld current=%d cache=%d",
+        entries.size(),exactDur,(long long)((av_gettime()-t0)/1000),
+        current?1:0,cacheDir.empty()?0:1);out(b);
+    }
+  }).detach();
+}
+// Seek target -> moof offset for fragmented-no-mfra. Index
+// (cache/background partial) first; else estimate the byte
+// offset from estimated duration and sync-scan a 2MB window
+// for validated moof candidates, adjusting by their tfdt
+// times (a few sequential window reads, never a full scan).
+static bool resolveFragSeek(LocalAvioState& st,double targetSec){
+  if(st.firstMoofOff<0||targetSec<=0)return false;
+  {
+    std::lock_guard<std::mutex>lk(g_fragIdx.m);
+    if(g_fragIdx.key==fragIndexKey(st)&&!g_fragIdx.entries.empty()){
+      auto& es=g_fragIdx.entries;
+      if(g_fragIdx.complete||es.back().first>=targetSec){
+        const std::pair<double,int64_t>* best=nullptr;
+        for(auto& e:es)
+          if(e.first<=targetSec&&(!best||e.first>best->first))best=&e;
+        if(best){
+          st.spliceOff=best->second; st.spliceBaseSec=best->first;
+          char b[192];snprintf(b,sizeof b,
+            "frag seek index target=%.3f moofOff=%lld base=%.3f complete=%d",
+            targetSec,(long long)st.spliceOff,st.spliceBaseSec,
+            g_fragIdx.complete?1:0);out(b);
+          return true;
+        }
+      }
+    }
+  }
+  double dur=st.fragDurSec;
+  if(dur<=0)return false;
+  double bps=(double)st.size/dur;
+  int64_t estOff=st.firstMoofOff+
+    (int64_t)((targetSec/dur)*(double)(st.size-st.firstMoofOff));
+  estOff=std::max(st.firstMoofOff,std::min(estOff,st.size-1));
+  double acceptTol=std::max(4.0,st.fragIntervalSec*2);
+  std::pair<double,int64_t> best{-1,-1}, firstAfter{-1,-1};
+  const int64_t kWin=2*1024*1024;
+  for(int probe=0;probe<8;probe++){
+    int64_t winOff=std::max(st.firstMoofOff,estOff-kWin/2);
+    int64_t winLen=std::min(kWin,st.size-winOff);
+    if(winLen<64)break;
+    std::vector<uint8_t> buf((size_t)winLen);
+    int64_t done=0;
+    while(done<winLen){
+      int want=(int)std::min<int64_t>(1024*1024,winLen-done);
+      if(!readLocalAt(st,winOff+done,buf.data()+done,want))break;
+      done+=want;
+    }
+    if(done<64)break;
+    double probeMinT=-1,probeMaxT=-1;
+    for(int64_t i=4;i+8<=done;i++){
+      if(memcmp(buf.data()+i,"moof",4))continue;
+      int64_t candOff=winOff+i-4;
+      if(candOff<st.firstMoofOff)continue;
+      int64_t boxSize=be32at(buf.data()+i-4);
+      if(boxSize<32||boxSize>64*1024*1024||candOff+boxSize>st.size)continue;
+      if(i+16>done||memcmp(buf.data()+i+8+4,"mfhd",4))continue;
+      double t=moofTimeAt(st,candOff,boxSize);
+      if(t<0)continue;
+      // Following box must be a fragment-sequence box (or EOF):
+      // kills 'moof' byte patterns inside mdat payload.
+      if(candOff+boxSize<st.size){
+        int64_t nbs=0; char ntype[5]; int nhl=8;
+        if(!readBoxHdr(st,candOff+boxSize,st.size,nbs,ntype,nhl))continue;
+        if(strcmp(ntype,"mdat")&&strcmp(ntype,"moof")&&strcmp(ntype,"styp")&&
+           strcmp(ntype,"sidx")&&strcmp(ntype,"free")&&strcmp(ntype,"mfra"))
+          continue;
+      }
+      if(probeMinT<0||t<probeMinT)probeMinT=t;
+      if(t>probeMaxT)probeMaxT=t;
+      if(t<=targetSec&&(best.first<0||t>best.first))best={t,candOff};
+      if(t>targetSec&&(firstAfter.first<0||t<firstAfter.first))firstAfter={t,candOff};
+      i+=boxSize-5; // next candidate cannot start inside this moof header area scan step
+    }
+    if(best.first>=0&&targetSec-best.first<=acceptTol)break;
+    if(probeMinT<0){ estOff+=kWin; if(estOff>=st.size)break; continue; }
+    if(probeMinT>targetSec){
+      if(winOff<=st.firstMoofOff)break; // already at first fragment
+      estOff-=(int64_t)((probeMinT-targetSec)*bps)+kWin/2;
+      if(estOff<st.firstMoofOff)estOff=st.firstMoofOff;
+    }else if(best.first>=0){
+      estOff+=(int64_t)((targetSec-best.first)*bps);
+      if(estOff>=st.size)break;
+    }else break;
+  }
+  std::pair<double,int64_t> pick=best.first>=0?best:firstAfter;
+  if(pick.second<0)return false;
+  st.spliceOff=pick.second; st.spliceBaseSec=pick.first;
+  char b[224];snprintf(b,sizeof b,
+    "frag seek estimate target=%.3f moofOff=%lld base=%.3f estDur=%.3f",
+    targetSec,(long long)st.spliceOff,st.spliceBaseSec,dur);out(b);
+  return true;
+}
 // Locate moov (+ fragmented/mfra) by top-level box walk, then
 // sequentially prefetch head (4MB: probe + first packets;
 // covers faststart moov) + tail moov (cap 192MB) + mfra +
@@ -945,6 +1417,7 @@ static void prefetchLocalOpen(LocalAvioState& st){
     if(!strcmp(type,"moov")&&st.moovOff<0){ st.moovOff=off; st.moovSize=avail; }
     if(!strcmp(type,"moof")){
       sawMoof=true;
+      if(st.firstMoofOff<0)st.firstMoofOff=off;
       if(moofs.size()<32)moofs.push_back({off,avail});
       // Small head moov + moof = fragmented: stop walking --
       // thousands more moof headers cold would fault exactly
@@ -972,6 +1445,7 @@ static void prefetchLocalOpen(LocalAvioState& st){
       }
     }
   }
+  if(st.fragNoMfra())estimateFragDuration(st);
   const int64_t kHead=4*1024*1024;
   st.prefetchBytes+=prefetchLocalRange(st,0,kHead,true);
   if(st.moovOff>=kHead){ // faststart moov already in head range
@@ -994,42 +1468,53 @@ static void prefetchLocalOpen(LocalAvioState& st){
 static int localAvioRead(void* opaque,uint8_t* buf,int bufSize){
   auto* st=(LocalAvioState*)opaque;
   if(localAvioInterrupted(st))return AVERROR_EXIT;
+  // st->pos is VIRTUAL (splice mapping for fragmented-no-mfra
+  // seek); fileOff is where bytes actually come from. Reads
+  // never cross the splice seam in one call.
+  int64_t fileOff=st->virtualToFile(st->pos);
+  if(st->spliceOff>0&&st->pos<st->firstMoofOff)
+    bufSize=(int)std::min<int64_t>(bufSize,st->firstMoofOff-st->pos);
   // Jump read outside the prefetched head/moov ranges (mkv
   // cues at tail, user seek): issue a 1MB OS prefetch ahead so
   // the following scattered faults become sequential page-in.
   // API-only (no touch) so the demuxer never blocks here;
   // capped total, sequential playback reads never trigger it.
-  if(st->view&&st->prevReadEnd>=0&&llabs(st->pos-st->prevReadEnd)>64*1024&&
+  if(st->view&&st->prevReadEnd>=0&&llabs(fileOff-st->prevReadEnd)>64*1024&&
      st->jumpPrefetchBytes<128*1024*1024&&
-     !(st->moovOff>=0&&st->pos>=st->moovOff&&st->pos<st->moovOff+st->moovSize)&&
-     st->pos>=4*1024*1024){
-    st->jumpPrefetchBytes+=prefetchLocalRange(*st,st->pos,1024*1024,false);
+     !(st->moovOff>=0&&fileOff>=st->moovOff&&fileOff<st->moovOff+st->moovSize)&&
+     fileOff>=4*1024*1024){
+    st->jumpPrefetchBytes+=prefetchLocalRange(*st,fileOff,1024*1024,false);
   }
   if(st->view){
-    if(st->pos>=st->size)return AVERROR_EOF;
-    int64_t avail=st->size-st->pos;
+    if(fileOff>=st->size)return AVERROR_EOF;
+    int64_t avail=st->size-fileOff;
     int n=(int)std::min<int64_t>(bufSize,avail);
-    if(!sehMemcpy(buf,st->view+st->pos,(size_t)n))return AVERROR_EOF;
-    st->pos+=n; st->bytesRead+=n; st->prevReadEnd=st->pos;
+    if(!sehMemcpy(buf,st->view+fileOff,(size_t)n))return AVERROR_EOF;
+    st->pos+=n; st->bytesRead+=n; st->prevReadEnd=fileOff+n;
     return n;
+  }
+  if(fileOff!=st->prevReadEnd){
+    LARGE_INTEGER dist; dist.QuadPart=fileOff;
+    if(!SetFilePointerEx(st->h,dist,nullptr,FILE_BEGIN))return AVERROR(EIO);
   }
   DWORD got=0;
   if(!ReadFile(st->h,buf,(DWORD)bufSize,&got,nullptr)){
     return GetLastError()==ERROR_HANDLE_EOF?AVERROR_EOF:AVERROR(EIO);
   }
-  st->bytesRead+=got; st->pos+=got; st->prevReadEnd=st->pos;
+  st->bytesRead+=got; st->pos+=got; st->prevReadEnd=fileOff+got;
   return got==0?AVERROR_EOF:(int)got;
 }
 static int64_t localAvioSeek(void* opaque,int64_t offset,int whence){
   auto* st=(LocalAvioState*)opaque;
   if(whence==AVSEEK_SIZE){ st->querySeekCount++;
-    return st->size>0?st->size:-1; }
+    int64_t vs=st->virtualSize();
+    return vs>0?vs:-1; }
   if(localAvioInterrupted(st))return -1;
   int w=whence&~AVSEEK_FORCE;
   int64_t base=0;
   if(w==SEEK_SET)base=0;
   else if(w==SEEK_CUR)base=st->pos;
-  else if(w==SEEK_END)base=st->size;
+  else if(w==SEEK_END)base=st->virtualSize();
   else return -1;
   int64_t np=base+offset;
   if(np<0)return -1;
@@ -1038,12 +1523,9 @@ static int64_t localAvioSeek(void* opaque,int64_t offset,int whence){
   // the random-fault count that actually costs cold time.
   if(np==st->pos)st->querySeekCount++; else st->realSeekCount++;
   st->seekCount++;
-  if(st->view){ st->pos=np; return np; }
-  LARGE_INTEGER dist; dist.QuadPart=np;
-  LARGE_INTEGER pos;
-  if(!SetFilePointerEx(st->h,dist,&pos,FILE_BEGIN))return -1;
-  st->pos=(int64_t)pos.QuadPart;
-  return st->pos;
+  // Virtual position only; the read path maps to file offset
+  // (splice seam included) and repositions the handle there.
+  st->pos=np; return np;
 }
 static void closeLocalAvio(LocalAvioState& st){
   if(st.view){UnmapViewOfFile(st.view);st.view=nullptr;}
@@ -1051,7 +1533,7 @@ static void closeLocalAvio(LocalAvioState& st){
   if(st.h){CloseHandle(st.h);st.h=nullptr;}
   st.mmap=false;
 }
-static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOContext** outPb){
+static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOContext** outPb,double seekSec=0,const std::string& cacheDir=""){
   *outPb=nullptr;
   int wlen=MultiByteToWideChar(CP_UTF8,0,pathUtf8.c_str(),-1,nullptr,0);
   if(wlen<=0)return false;
@@ -1062,8 +1544,15 @@ static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOCon
     FILE_ATTRIBUTE_NORMAL|FILE_FLAG_RANDOM_ACCESS,nullptr);
   if(h==INVALID_HANDLE_VALUE)return false;
   st.h=h;
+  st.pathUtf8=pathUtf8; st.cacheDir=cacheDir;
   LARGE_INTEGER sz;
   st.size=GetFileSizeEx(h,&sz)?(int64_t)sz.QuadPart:0;
+  { BY_HANDLE_FILE_INFORMATION fi;
+    if(GetFileInformationByHandle(h,&fi)){
+      LARGE_INTEGER mt; mt.LowPart=fi.ftLastWriteTime.dwLowDateTime;
+      mt.HighPart=(LONG)fi.ftLastWriteTime.dwHighDateTime;
+      st.mtime=(int64_t)mt.QuadPart;
+    } }
   if(st.size>0){
     st.mapping=CreateFileMappingW(h,nullptr,PAGE_READONLY,0,0,nullptr);
     if(st.mapping){
@@ -1080,12 +1569,21 @@ static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOCon
   // Sequentially warm head+moov before the demuxer jump-reads
   // sample tables (3544 scattered faults = 41s cold, see above).
   prefetchLocalOpen(st);
+  if(st.fragNoMfra()){
+    loadFragCache(st); // exact duration + seek map when present
+    if(seekSec>0.5)resolveFragSeek(st,seekSec);
+  }
   const int kAvioBuf=4*1024;
   unsigned char* buf=(unsigned char*)av_malloc(kAvioBuf+64); // +padding libav may over-read
   if(!buf){closeLocalAvio(st);return false;}
   AVIOContext* pb=avio_alloc_context(buf,kAvioBuf,0,&st,localAvioRead,nullptr,localAvioSeek);
   if(!pb){av_free(buf);closeLocalAvio(st);return false;}
-  pb->seekable=AVIO_SEEKABLE_NORMAL;
+  // Fragmented-no-mfra: present non-seekable during open +
+  // find_stream_info so mov does not scan every moof (36s
+  // cold on the user file); restored in ijkPlayerRun after
+  // find_stream_info. Seek on this shape is splice-reopen,
+  // never avformat_seek_file (silently clamps to fragment 1).
+  pb->seekable=st.fragNoMfra()?0:AVIO_SEEKABLE_NORMAL;
   *outPb=pb; return true;
 }
 static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
@@ -1112,7 +1610,9 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     LocalAvioState lavio; lavio.ictx=&ictx;
     AVIOContext* lavioPb=nullptr;
     bool isRelayUrl=url.find("127.0.0.1")!=std::string::npos&&url.find("/ts/")!=std::string::npos;
-    if(isLocal&&url.find("://")==std::string::npos&&openLocalAvio(url,lavio,&lavioPb)){
+    std::string cacheDir;
+    {std::lock_guard<std::mutex>lk(g_curMtx); cacheDir=g_cacheDir;}
+    if(isLocal&&url.find("://")==std::string::npos&&openLocalAvio(url,lavio,&lavioPb,seekSec,cacheDir)){
       ic->pb=lavioPb;
       ic->flags|=AVFMT_FLAG_CUSTOM_IO;
     }
@@ -1202,12 +1702,13 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       if(dot!=std::string::npos&&(slash==std::string::npos||dot>slash)&&url.size()-dot<=10)
         ext=url.substr(dot+1);
       for(char&ch:ext)if(!isalnum((unsigned char)ch)&&ch!='+'&&ch!='-')ch='_';
-      char b[768];snprintf(b,sizeof b,"step open ext=%s pathBytes=%zu local=%d relay=%d attempt=%d avio=%s moovOff=%lld moovSize=%lld prefetchMs=%lld prefetchBytes=%lld frag=%d mfra=%d mfraOff=%lld mfraSize=%lld fragDur=%.3f boxes=%s",
+      char b[768];snprintf(b,sizeof b,"step open ext=%s pathBytes=%zu local=%d relay=%d attempt=%d avio=%s moovOff=%lld moovSize=%lld prefetchMs=%lld prefetchBytes=%lld frag=%d mfra=%d mfraOff=%lld mfraSize=%lld fragDur=%.3f fragExact=%d spliceOff=%lld spliceBase=%.3f boxes=%s",
         ext.c_str(),url.size(),isLocal?1:0,isRelay?1:0,retries,lavioPb?(lavio.mmap?"mmap":"file"):"default",
         (long long)lavio.moovOff,(long long)lavio.moovSize,
         (long long)lavio.prefetchMs,(long long)lavio.prefetchBytes,
         lavio.fragmented?1:0,lavio.hasMfra?1:0,
         (long long)lavio.mfraOff,(long long)lavio.mfraSize,lavio.fragDurSec,
+        lavio.fragDurExact?1:0,(long long)lavio.spliceOff,lavio.spliceBaseSec,
         lavio.boxList.empty()?"-":lavio.boxList.c_str());out(b); }
     auto openT0=av_gettime();
     // Open+find deadline is ONLY an anti-wedge guard now: local
@@ -1323,6 +1824,14 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     // Stream info is in: the open deadline must never interrupt
     // normal playback reads (demux loop uses the same ic).
     ictx.deadlineUs=0;
+    if(lavioPb&&lavio.fragNoMfra()){
+      // Open+probe done without the moof scan; restore the
+      // seekable flag for honesty (seek itself is splice
+      // reopen, see LocalAvioState) and build the fragment
+      // index in the background for exact duration/seeks.
+      lavioPb->seekable=AVIO_SEEKABLE_NORMAL;
+      startFragIndexer(lavio);
+    }
     if(vi<0&&ai<0){closeIc();out("error no audio/video stream");Sleep(300);retries++;continue;}
     // No audio after a real find_stream_info = genuinely silent
     // file (accept); only escalate probe when info was skipped.
@@ -1362,6 +1871,14 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     int64_t startTb[2]={0,0}; double startOffset=0;
     if(vi>=0&&ic->streams[vi]->start_time!=AV_NOPTS_VALUE)startTb[0]=ic->streams[vi]->start_time;
     if(ai>=0&&ic->streams[ai]->start_time!=AV_NOPTS_VALUE)startTb[1]=ic->streams[ai]->start_time;
+    // Splice seek: stream start_time is the target fragment's
+    // absolute tfdt time; rebasing by it would display the
+    // seek point as 0. Rebase only down to spliceBaseSec so
+    // position stays on the file timeline.
+    if(lavio.spliceOff>0&&lavio.spliceBaseSec>=0){
+      if(vi>=0)startTb[0]-=llround(lavio.spliceBaseSec/av_q2d(ic->streams[vi]->time_base));
+      if(ai>=0)startTb[1]-=llround(lavio.spliceBaseSec/av_q2d(ic->streams[ai]->time_base));
+    }
     if(ai>=0&&vi>=0){
       double vs=startTb[0]*av_q2d(ic->streams[vi]->time_base);
       double as=startTb[1]*av_q2d(ic->streams[ai]->time_base);
@@ -1402,13 +1919,19 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     // bogus tfra parse cannot shrink a correct duration.
     if(lavio.fragDurSec>0&&(durSec<=0||lavio.fragDurSec>durSec*1.5))
       durSec=lavio.fragDurSec;
+    // Fragmented-no-mfra: libav duration is the first fragment
+    // (or a virtual-size estimate when spliced); ours is the
+    // mvhd/head-bitrate estimate, exact once indexed/cached.
+    if(lavio.fragNoMfra()&&lavio.fragDurSec>0)
+      durSec=lavio.fragDurSec;
     bool isHls=ic->iformat&&ic->iformat->name&&strstr(ic->iformat->name,"hls");
     int seekable=(durSec>0&&(isLocal||(ic->pb&&ic->pb->seekable)||isHls))?1:0;
     g_durSec=durSec; g_seekable=seekable; g_posSec=seekSec>0?seekSec:0;
-    {char b[384];snprintf(b,sizeof b,"seekinfo seekable=%d duration=%.3f findInfo=%d streamDur=%.3f local=%d fmt=%s frag=%d mfra=%d fragDur=%.3f v=%s %dx%d nbFrames=%lld a=%s sr=%d ch=%d",
+    {char b[384];snprintf(b,sizeof b,"seekinfo seekable=%d duration=%.3f findInfo=%d streamDur=%.3f local=%d fmt=%s frag=%d mfra=%d fragDur=%.3f fragExact=%d spliceBase=%.3f v=%s %dx%d nbFrames=%lld a=%s sr=%d ch=%d",
       seekable,durSec,didFindInfo?1:0,streamDur,isLocal?1:0,
       (ic->iformat&&ic->iformat->name)?ic->iformat->name:"-",
       lavio.fragmented?1:0,lavio.hasMfra?1:0,lavio.fragDurSec,
+      lavio.fragDurExact?1:0,lavio.spliceBaseSec,
       vi>=0?avcodec_get_name(ic->streams[vi]->codecpar->codec_id):"-",
       vi>=0?ic->streams[vi]->codecpar->width:0,
       vi>=0?ic->streams[vi]->codecpar->height:0,
@@ -1417,7 +1940,17 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       ai>=0?ic->streams[ai]->codecpar->sample_rate:0,
       ai>=0?ic->streams[ai]->codecpar->ch_layout.nb_channels:0);out(b);}
     if(seekSec>0.5){
-      if(seekable){
+      if(lavio.spliceOff>0){
+        char b[160];snprintf(b,sizeof b,"seek target=%.3f splice base=%.3f moofOff=%lld",
+          seekSec,lavio.spliceBaseSec,(long long)lavio.spliceOff);out(b);
+        g_posSec=lavio.spliceBaseSec;
+      }else if(lavio.fragNoMfra()){
+        // Splice resolve failed: avformat_seek_file would
+        // silently clamp to fragment 1. Play from start and
+        // say so in the log instead of pretending.
+        char b[160];snprintf(b,sizeof b,"seek target=%.3f splice resolve failed, from start",seekSec);out(b);
+        g_posSec=0;
+      }else if(seekable){
         int64_t ts=llround(seekSec*AV_TIME_BASE)+(ic->start_time!=AV_NOPTS_VALUE?ic->start_time:0);
         int sr=avformat_seek_file(ic,-1,INT64_MIN,ts,INT64_MAX,0);
         if(sr<0){int si2=vi>=0?vi:ai; if(si2>=0)sr=av_seek_frame(ic,si2,llround(seekSec/av_q2d(ic->streams[si2]->time_base))+startTb[vi>=0?0:1],AVSEEK_FLAG_BACKWARD);}
@@ -1799,7 +2332,7 @@ static napi_value jsInitImpl(napi_env env,napi_callback_info info){ nlog("jsInit
   napi_value r; napi_get_undefined(env,&r); return r;
 }
 static napi_value jsLoadImpl(napi_env env,napi_callback_info info){ nlog("jsLoad begin");
-  size_t argc=5; napi_value argv[5]; napi_get_cb_info(env,info,&argc,argv,nullptr,nullptr);
+  size_t argc=6; napi_value argv[6]; napi_get_cb_info(env,info,&argc,argv,nullptr,nullptr);
   if(argc<1){napi_throw_error(env,nullptr,"load(url) requires 1 arg");return nullptr;}
   std::string url;
   if(!getStr(env,argv[0],url)||url.empty()){napi_throw_error(env,nullptr,"load url invalid");return nullptr;}
@@ -1811,7 +2344,11 @@ static napi_value jsLoadImpl(napi_env env,napi_callback_info info){ nlog("jsLoad
   // the black popup until "started" so the renderer's
   // 正在打开/错误 UI is actually visible during a slow open.
   bool keepVisible=false; if(argc>=5)napi_get_value_bool(env,argv[4],&keepVisible);
-  {std::lock_guard<std::mutex>lk(g_curMtx); g_curUrl=url; g_curProfile=prof;}
+  // cacheDir: data dir for the fragment-index cache
+  // (fragmented-no-mfra exact duration/seek map, second open).
+  std::string cacheDir; if(argc>=6)getStr(env,argv[5],cacheDir);
+  {std::lock_guard<std::mutex>lk(g_curMtx); g_curUrl=url; g_curProfile=prof;
+   if(!cacheDir.empty())g_cacheDir=cacheDir;}
   {std::lock_guard<std::mutex>lk(g_proxyMtx); g_proxyUrl=proxy;}
   g_profile=(prof.find("-hls")!=std::string::npos?2:0);
   g_paused=false; g_loadT0=av_gettime();

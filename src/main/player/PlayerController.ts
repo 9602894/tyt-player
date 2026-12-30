@@ -11,7 +11,7 @@ import { open as openFile } from 'node:fs/promises';
 import { createServer, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { isAbsolute, join } from 'node:path';
 import { net, type BrowserWindow } from 'electron';
-import { logsDir, resourcesDir, hwndOf } from '../util/paths';
+import { logsDir, resourcesDir, hwndOf, userDataDir } from '../util/paths';
 import { proxyFor } from '../net/proxy';
 import { OPEN_WATCHDOG_MS, describePathForLog, extOf, isHttpUrl, isHlsUrl, isMediaPath, isNetworkUrl, isPlaylistPath, isTsUrl,
   localFileError, parsePlaylistEntries, sniffStreamKind, warmRanges } from '../../shared/media';
@@ -55,7 +55,7 @@ interface RelaySession {
 
 interface LibavAddon {
   init(parentHwnd: number, hidden: boolean, cb: (line: string) => void): void;
-  load(url: string, profile?: string, seekSec?: number, proxy?: string, keepVisible?: boolean): void;
+  load(url: string, profile?: string, seekSec?: number, proxy?: string, keepVisible?: boolean, cacheDir?: string): void;
   seek?(sec: number): boolean;
   position?(): { position: number; duration: number; seekable: boolean };
   rect(x: number, y: number, w: number, h: number): void;
@@ -431,6 +431,15 @@ export class PlayerController {
           this.setSeek({ seekable: si[1] === '1' && dur > 0, duration: dur > 0 ? dur : 0, live: false });
         }
         if (line.startsWith('perf ')) {
+          // Duration correction: fragmented-no-mfra opens with an
+          // estimated duration; the background index makes it
+          // exact and native perf dur= carries the correction.
+          const dm = line.match(/ dur=(-?[\d.]+)/);
+          if (dm && this.seekState.kind === 'direct') {
+            const d = Number(dm[1]);
+            if (d > 0 && Math.abs(d - this.seekState.duration) > 0.5)
+              this.setSeek({ duration: d, seekable: true });
+          }
           const bm = line.match(/ bufSec=(-?[\d.]+)/);
           if (bm) this.buffered = Math.max(0, Number(bm[1]));
           const pm = line.match(/ pos=(-?[\d.]+)/);
@@ -472,7 +481,7 @@ export class PlayerController {
     this.win = win; this.rect = rect; this.url = target; this.started = false;
     this.nativePos = 0; this.tsTotalBytes = 0; this.paused = false; this.buffered = 0;
     this.endedFlag = false; this.errorMsg = ''; this.audioOnly = false; this.posDisplayAtFirst = seekSec;
-    this.hlsAnchor = null; this.posEpochBase = null; this.posDisplayAtFirst = 0;
+    this.hlsAnchor = null; this.posEpochBase = null; // posDisplayAtFirst=seekSec above (resume epoch guard)
     this.bindWindowMove(win);
     this.seekState = { ...NO_SEEK };
     // Bind kernel to live window in MAIN: closing the route window
@@ -608,7 +617,9 @@ export class PlayerController {
     const proxy = isHttpUrl(target) && !relayPromise ? proxyFor(target) : '';
     this.L(`内核=ijkplayer profile=${this.profile} seek=${seekSec} proxy=${proxy ? 'system' : 'direct'}`);
     this.cancelWarm(); // native open owns the disk from here
-    addon.load(playTarget, this.profile, relayPromise ? 0 : seekSec, proxy); // native thread; returns immediately
+    // cacheDir: fragment-index cache (fragmented-no-mfra exact
+    // duration/seek map on second open) lives in the data dir.
+    addon.load(playTarget, this.profile, relayPromise ? 0 : seekSec, proxy, false, userDataDir()); // native thread; returns immediately
     this.armOpenWatchdog(target);
     this.emit();
     return { session: this.session };

@@ -13,8 +13,8 @@ const path = require('node:path');
 console.log(`[ci-player] host execPath=${process.execPath} electron=${process.versions.electron || 'none'}`);
 if (/node\.exe$/i.test(process.execPath)) { console.error('[ci-player] refusing plain node.exe host'); process.exit(2); }
 const addonPath = process.env.CI_NODE;
-const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3, avi: process.env.CI_AVI, flac: process.env.CI_FLAC, dat: process.env.CI_DAT, longname: process.env.CI_LONGNAME, bigmp4: process.env.CI_BIGMP4, fragmp4: process.env.CI_FRAGMP4 };
-if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3 || !files.avi || !files.flac || !files.dat || !files.longname || !files.bigmp4 || !files.fragmp4) {
+const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3, avi: process.env.CI_AVI, flac: process.env.CI_FLAC, dat: process.env.CI_DAT, longname: process.env.CI_LONGNAME, bigmp4: process.env.CI_BIGMP4, fragmp4: process.env.CI_FRAGMP4, fragnomfra: process.env.CI_FRAGNOMFRA };
+if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3 || !files.avi || !files.flac || !files.dat || !files.longname || !files.bigmp4 || !files.fragmp4 || !files.fragnomfra) {
   console.error('CI_NODE/CI_MP4/CI_MKV/CI_TS/CI_MP3/CI_AVI/CI_FLAC/CI_DAT/CI_LONGNAME/CI_BIGMP4 missing'); process.exit(2);
 }
 process.env.PATH = `${path.dirname(addonPath)};${process.env.PATH || ''}`;
@@ -248,6 +248,51 @@ async function main() {
   perf = await waitPerf((p) => p.pos >= 55, 20000, 'fragmp4 seek land');
   await waitFor((l) => l.startsWith('ended '), 20000, 'fragmp4 ended', mark);
   console.log(`[ci-player] fragmp4 seek+ended PASS pos=${perf.pos}`);
+
+  // --- fragmented mp4 WITHOUT mfra: no scan, estimate, splice seek ---
+  // User 2026-12-30 18:20: frag=1 mfra=0 openMs=36281
+  // seekCount=3606 cold. Non-seekable-at-open must collapse
+  // seeks, duration must be the estimate (~60s, not first
+  // fragment ~1s), seek(57) must land via splice (libav seek
+  // silently clamps to fragment 1 in this mode), and the
+  // background index cache must hit on the second open.
+  const fragCacheDir = path.join(require('node:os').tmpdir(), 'tyt-frag-cache-ci');
+  require('node:fs').rmSync(fragCacheDir, { recursive: true, force: true });
+  mark = lines.length;
+  addon.load(files.fragnomfra, 'ijkplayer', 0, '', false, fragCacheDir);
+  await waitFor((l) => l.startsWith('started '), 20000, 'fragnomfra started', mark);
+  const fnOpen = lines.slice(mark).find((l) => l.startsWith('step open ext='));
+  assert(fnOpen && fnOpen.includes('frag=1') && fnOpen.includes('mfra=0'),
+    'fragnomfra not detected fragmented no-mfra: ' + fnOpen);
+  const fnDone = lines.slice(mark).find((l) => l.startsWith('step open_input done'));
+  const fnSeeks = Number(/seekCount=(\d+)/.exec(fnDone || '')?.[1]);
+  assert(fnSeeks >= 0 && fnSeeks < 40,
+    `fragnomfra seekCount=${fnSeeks} (moof scan not stopped) ${fnDone}`);
+  const fnSeekinfo = lines.slice(mark).find((l) => l.startsWith('seekinfo '));
+  const fnDur = Number(/duration=([\d.]+)/.exec(fnSeekinfo || '')?.[1]);
+  assert(fnDur > 45 && fnDur < 80,
+    `fragnomfra duration=${fnDur} (estimate failed, first-fragment leak?) ${fnSeekinfo}`);
+  assert(/seekable=1/.test(fnSeekinfo), `fragnomfra not seekable ${fnSeekinfo}`);
+  perf = await waitPerf((p) => p.frames >= 20 && p.pos < 6, 20000, 'fragnomfra advance');
+  console.log(`[ci-player] fragnomfra PASS seekCount=${fnSeeks} duration=${fnDur} frames=${perf.frames} pos=${perf.pos}`);
+  assert(addon.seek(57) === true, 'fragnomfra seek(57) rejected');
+  perf = await waitPerf((p) => p.pos >= 55 && p.pos <= 62, 20000, 'fragnomfra splice seek land');
+  await waitFor((l) => l.startsWith('ended '), 20000, 'fragnomfra ended', mark);
+  const fnSeekLine = lines.slice(mark).find((l) => l.startsWith('frag seek '));
+  assert(fnSeekLine, 'fragnomfra splice seek line missing');
+  console.log(`[ci-player] fragnomfra seek+ended PASS pos=${perf.pos} ${fnSeekLine}`);
+  // Second open: background index cache must hit with exact duration.
+  mark = lines.length;
+  addon.load(files.fragnomfra, 'ijkplayer', 0, '', false, fragCacheDir);
+  await waitFor((l) => l.startsWith('started '), 20000, 'fragnomfra reopen started', mark);
+  const fnCache = lines.slice(mark).find((l) => l.startsWith('frag index cache hit'));
+  assert(fnCache, 'fragnomfra index cache did not hit on second open');
+  const fnOpen2 = lines.slice(mark).find((l) => l.startsWith('step open ext='));
+  assert(fnOpen2 && fnOpen2.includes('fragExact=1'), 'fragnomfra reopen not exact: ' + fnOpen2);
+  const fnSeekinfo2 = lines.slice(mark).find((l) => l.startsWith('seekinfo '));
+  const fnDur2 = Number(/duration=([\d.]+)/.exec(fnSeekinfo2 || '')?.[1]);
+  assert(fnDur2 > 55 && fnDur2 < 65, `fragnomfra cached duration=${fnDur2} ${fnSeekinfo2}`);
+  console.log(`[ci-player] fragnomfra cache PASS ${fnCache} duration=${fnDur2}`);
 
   // --- nonexistent file: fast error-final, never hangs in open ---
   mark = lines.length;
