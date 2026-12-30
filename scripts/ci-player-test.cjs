@@ -191,6 +191,22 @@ async function main() {
   assert(bigBytes > 0 && bigBytes <= Math.max(bigSize * 0.05, 2 * 1024 * 1024),
     `bigmp4 open bytesRead=${bigBytes} fileSize=${bigSize} (${bigOpenDone})`);
   assert(bigSeeks > 0, `bigmp4 seekCount=${bigSeeks} (${bigOpenDone})`);
+  // Sequential moov prefetch (user 15:37: bytesRead down to
+  // 14.6MB but 3544 scattered faults still took 41s cold).
+  // CI disk is warm so cold speed is NOT proven here; assert
+  // moov was located, prefetch ran bounded, and real/query
+  // seek split is logged for the real-machine verdict.
+  const moovOff = Number(/moovOff=(-?\d+)/.exec(bigOpenDone || '')?.[1]);
+  const moovSize = Number(/moovSize=(\d+)/.exec(bigOpenDone || '')?.[1]);
+  const prefetchMs = Number(/prefetchMs=(\d+)/.exec(bigOpenDone || '')?.[1]);
+  const prefetchBytes = Number(/prefetchBytes=(\d+)/.exec(bigOpenDone || '')?.[1]);
+  const realSeek = Number(/realSeek=(\d+)/.exec(bigOpenDone || '')?.[1]);
+  assert(moovOff >= 0 && moovSize > 0, `bigmp4 moov not located: ${bigOpenDone}`);
+  assert(prefetchBytes > 0 && prefetchBytes < bigSize,
+    `bigmp4 prefetchBytes=${prefetchBytes} fileSize=${bigSize} (must be bounded, not whole file)`);
+  assert(prefetchMs >= 0 && realSeek > 0,
+    `bigmp4 prefetchMs=${prefetchMs} realSeek=${realSeek} (${bigOpenDone})`);
+  console.log(`[ci-player] bigmp4 prefetch moovOff=${moovOff} moovSize=${moovSize} prefetchMs=${prefetchMs} prefetchBytes=${prefetchBytes} realSeek=${realSeek}`);
   perf = await waitPerf((p) => p.frames >= 20, 20000, 'bigmp4 advance');
   console.log(`[ci-player] bigmp4 PASS openMs=${bigOpenMs} firstFrameMs=${bigFirstMs} bytesRead=${bigBytes}/${bigSize} seekCount=${bigSeeks} loadToStartedMs=${Date.now() - bigT0} frames=${perf.frames}`);
   // Seek near the end through the mapping and play to ended.

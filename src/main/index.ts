@@ -1,6 +1,7 @@
 // tyt万能播放器 main process: one window, ijkplayer kernel in-process.
 import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { stat as statAsync } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { PlayerController, type PlayerRect } from './player/PlayerController';
 import { initDataDir, logsDir } from './util/paths';
@@ -10,6 +11,8 @@ import { extOf, isNetworkUrl, isPlaylistPath, isScannableMediaPath, isSubtitlePa
   parsePlaylistEntries, shouldAttemptPath, sortPlaylist,
   AUDIO_EXTS, MEDIA_EXTS, PLAYLIST_EXTS, VIDEO_EXTS } from '../shared/media';
 import { subtitleCandidates } from '../shared/srt';
+import { pruneDeadHistory, pruneDeadPaths } from '../shared/prune';
+import type { HistoryItem } from '../shared/history';
 
 declare const BUILD_SHA: string;
 const SHA = typeof BUILD_SHA !== 'undefined' && BUILD_SHA ? BUILD_SHA : 'dev';
@@ -141,6 +144,38 @@ ipcMain.handle('dialog:openSubtitle', async () => {
   return r.canceled ? '' : (r.filePaths[0] || '');
 });
 ipcMain.handle('fs:expand', (_e, paths: string[]) => expandPaths(Array.isArray(paths) ? paths : []));
+// 「保活」: remove playlist/history entries whose local file was
+// deleted or moved. Existence is checked here in the main
+// process with async stat in batches (a directory counts as
+// dead; network URLs are kept without probing), so even a
+// thousand-entry list never blocks the UI. The pruned lists
+// are persisted immediately -- a restart must not resurrect
+// dead entries. Currently-playing entry: removed from the
+// lists like any other, playback itself is not touched.
+ipcMain.handle('fs:pruneDead', async (_e, payload: { playlist?: unknown; history?: unknown }) => {
+  const playlist = Array.isArray(payload?.playlist)
+    ? payload.playlist.filter((x): x is string => typeof x === 'string') : [];
+  const history = Array.isArray(payload?.history)
+    ? payload.history.filter((x): x is HistoryItem =>
+      !!x && typeof x === 'object' && typeof (x as HistoryItem).path === 'string') : [];
+  const locals = [...new Set([...playlist, ...history.map((h) => h.path)]
+    .filter((p) => p.trim() && !isNetworkUrl(p)))];
+  const aliveSet = new Set<string>();
+  const BATCH = 64;
+  for (let i = 0; i < locals.length; i += BATCH) {
+    await Promise.all(locals.slice(i, i + BATCH).map(async (p) => {
+      try { if ((await statAsync(p)).isFile()) aliveSet.add(p); } catch { /* gone/moved */ }
+    }));
+  }
+  const alive = (p: string) => aliveSet.has(p);
+  const pl = pruneDeadPaths(playlist, alive);
+  const hi = pruneDeadHistory(history, alive);
+  saveStore({ playlist: pl.kept, history: hi.kept });
+  controller.logLine(`保活：播放列表删 ${pl.removed.length} 条，历史删 ${hi.removed.length} 条（共查 ${locals.length} 个本地路径）`);
+  return { playlist: pl.kept, history: hi.kept,
+    removedPlaylist: pl.removed.length, removedHistory: hi.removed.length,
+    removedPaths: [...new Set([...pl.removed, ...hi.removed.map((h) => h.path)])] };
+});
 ipcMain.handle('fs:findSubtitle', (_e, mediaPath: string) => {
   if (!mediaPath || /^https?:\/\//i.test(mediaPath)) return '';
   for (const c of subtitleCandidates(mediaPath)) if (existsSync(c)) return c;

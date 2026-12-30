@@ -9,6 +9,7 @@ const api = {
   openFolder: () => ipcRenderer.invoke('dialog:openFolder'),
   openSubtitle: () => ipcRenderer.invoke('dialog:openSubtitle'),
   expandPaths: (paths: string[]) => ipcRenderer.invoke('fs:expand', paths),
+  pruneDead: (payload: { playlist: string[]; history: unknown[] }) => ipcRenderer.invoke('fs:pruneDead', payload),
   findSubtitle: (mediaPath: string) => ipcRenderer.invoke('fs:findSubtitle', mediaPath),
   readSubtitle: (path: string) => ipcRenderer.invoke('fs:readSubtitle', path),
   play: (url: string, rect: unknown, seekSec: number) => ipcRenderer.invoke('player:play', url, rect, seekSec),

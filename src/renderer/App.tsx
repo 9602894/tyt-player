@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AUDIO_EXTS, MEDIA_EXTS, VIDEO_EXTS, displayName, isAudioPath, isHttpUrl, nextIndex, prevIndex, sortPlaylist } from '../shared/media';
 import { progressRatio, removeHistory, resumePosition, upsertHistory, type HistoryItem } from '../shared/history';
+import { pruneFeedback } from '../shared/prune';
 import { cueAt, parseSrt, type Cue } from '../shared/srt';
 import { ASPECTS, SPEEDS, clampPos, formatTime, ratioOf } from '../shared/progress';
 
@@ -33,6 +34,7 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false);
   const [seekDrag, setSeekDrag] = useState<number | null>(null);
   const [loadElapsed, setLoadElapsed] = useState(0);
+  const [pruneMsg, setPruneMsg] = useState('');
 
   const stageRef = useRef<HTMLDivElement>(null);
   const hideTimer = useRef<number | null>(null);
@@ -43,6 +45,9 @@ export default function App() {
   const prevVolume = useRef(0.8);
   const lastSubText = useRef('');
   const lastHistorySave = useRef(0);
+  // Path pruned by 保活 while it is still playing: periodic
+  // history saves must not resurrect it until playback moves on.
+  const prunedPlaying = useRef('');
 
   const rectOf = useCallback(() => {
     const el = stageRef.current;
@@ -63,7 +68,7 @@ export default function App() {
   }, []);
 
   const recordHistory = useCallback((path: string, position: number, duration: number) => {
-    if (!path) return;
+    if (!path || path === prunedPlaying.current) return;
     const item: HistoryItem = { path, name: displayName(path), position, duration, updatedAt: Date.now() };
     saveHistory(upsertHistory(stateRef.current.history, item));
   }, [saveHistory]);
@@ -85,6 +90,7 @@ export default function App() {
     if (stateRef.current.current && stateRef.current.current !== path) {
       recordHistory(stateRef.current.current, stateRef.current.st.position, stateRef.current.st.duration);
     }
+    if (path !== prunedPlaying.current) prunedPlaying.current = '';
     setCurrent(path); setSt({ ...EMPTY_STATE, url: path }); setDisplayPos(0);
     basePos.current = { pos: 0, at: Date.now() };
     const resume = opts?.resume === false ? 0 : resumePosition(hist.find((h) => h.path === path));
@@ -110,6 +116,21 @@ export default function App() {
     savePlaylist(merged);
     void play(paths[0]);
   }, [play, savePlaylist]);
+
+  // 「保活」: ask the main process to drop playlist/history
+  // entries whose file was deleted or moved (network kept).
+  // A currently-playing dead entry leaves the lists but keeps
+  // playing; prunedPlaying stops history saves re-adding it.
+  const pruneAlive = useCallback(async () => {
+    const { playlist: pl, history: hi, current: cur } = stateRef.current;
+    if (!pl.length && !hi.length) { setPruneMsg(pruneFeedback(0, 0)); return; }
+    const r = await window.tyt.pruneDead({ playlist: pl, history: hi }) as {
+      playlist: string[]; history: HistoryItem[];
+      removedPlaylist: number; removedHistory: number; removedPaths: string[] };
+    setPlaylist(r.playlist); setHistory(r.history);
+    if (cur && r.removedPaths.includes(cur)) prunedPlaying.current = cur;
+    setPruneMsg(pruneFeedback(r.removedPlaylist, r.removedHistory));
+  }, []);
 
   const stop = useCallback(() => {
     recordHistory(stateRef.current.current, stateRef.current.st.position, stateRef.current.st.duration);
@@ -339,7 +360,10 @@ export default function App() {
                 {history.length > 0 && (
                   <div className="recent">
                     <div className="recent-head"><span>最近播放</span>
-                      <button className="link" onClick={() => saveHistory([])}>清空</button></div>
+                      <span><button className="link" onClick={() => saveHistory([])}>清空</button>
+                      <button className="link" title="删掉已删除或移动位置的失效条目"
+                        onClick={() => void pruneAlive()}>保活</button></span></div>
+                    {pruneMsg && <div className="prune-msg">{pruneMsg}</div>}
                     {history.slice(0, 6).map((h) => (
                       <div key={h.path} className="recent-item" onDoubleClick={() => void play(h.path)}>
                         <span className="recent-name" title={h.path}>{h.name}</span>
@@ -437,7 +461,10 @@ export default function App() {
                     if (files.length) savePlaylist(sortPlaylist([...playlist, ...files]));
                   }}>添加文件夹</button>
                   <button onClick={() => savePlaylist([])}>清空</button>
+                  <button title="删掉已删除或移动位置的失效条目"
+                    onClick={() => void pruneAlive()}>保活</button>
                 </div>
+                {pruneMsg && <div className="prune-msg">{pruneMsg}</div>}
                 <div className="panel-list">
                   {playlist.map((p, i) => (
                     <div key={`${p}-${i}`} className={`panel-item${p === current ? ' current' : ''}`}
@@ -452,7 +479,10 @@ export default function App() {
               </>
             ) : (
               <>
-                <div className="panel-actions"><button onClick={() => saveHistory([])}>清空历史</button></div>
+                <div className="panel-actions"><button onClick={() => saveHistory([])}>清空历史</button>
+                  <button title="删掉已删除或移动位置的失效条目"
+                    onClick={() => void pruneAlive()}>保活</button></div>
+                {pruneMsg && <div className="prune-msg">{pruneMsg}</div>}
                 <div className="panel-list">
                   {history.map((h) => (
                     <div key={h.path} className="panel-item" onDoubleClick={() => void play(h.path)} title={h.path}>

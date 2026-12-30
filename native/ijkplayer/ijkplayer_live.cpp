@@ -24,6 +24,8 @@
 #include <dxgi1_2.h>
 #include <audioclient.h>
 #include <cstdio>
+#include <cstdlib>
+#include <utility>
 #include <cerrno>
 #include <cctype>
 #include <cstring>
@@ -647,6 +649,22 @@ struct OpenInterruptCtx{
 // find_stream_info done: if bytesRead is only tens of MB yet
 // openMs is still ~20s, the time is AV full-file scan or the
 // disk itself, not our read pattern -- one log settles it.
+// That log came (2026-12-30 15:37, new 3.33GB mp4): 4KB buffer
+// cut bytesRead 211MB -> 14.6MB as predicted, but openMs was
+// still 40982 with seekCount=3544 (hot reopen 103ms, same
+// bytesRead). So the cost is 3544 scattered page faults at
+// ~11ms random-seek each on the cold disk, not bandwidth.
+// Fix: before open_input, walk top-level ISO-BMFF box headers
+// (a handful of reads), locate moov, and sequentially prefetch
+// moov + file head into the page cache (PrefetchVirtualMemory
+// + in-order page touch, so it is guaranteed warm, in order --
+// sequential fault-in is what disk readahead/AV handle well).
+// The demuxer's thousands of sample-table jump-reads then hit
+// cache. Jump reads outside the prefetched ranges (mkv cues,
+// user seek) issue a 1MB PrefetchVirtualMemory ahead. Logs
+// moovOff/moovSize/prefetchMs/prefetchBytes + realSeek vs
+// querySeek (SEEK_CUR tell / same-position) so the next user
+// log proves prefetch coverage and true jump count.
 // Lifecycle: AVFMT_FLAG_CUSTOM_IO means libav never closes pb;
 // closeIc() frees pb + unmaps + closes handles on EVERY exit
 // path (open failure included). Network/relay paths untouched.
@@ -657,8 +675,15 @@ struct LocalAvioState{
   int64_t size=0;   // snapshot at open
   int64_t pos=0;
   int64_t bytesRead=0;
-  long long seekCount=0;
+  long long seekCount=0;      // all seek callbacks (compat)
+  long long realSeekCount=0;  // position actually changed
+  long long querySeekCount=0; // AVSEEK_SIZE / tell / same pos
   bool mmap=false;
+  int64_t moovOff=-1, moovSize=0;
+  int64_t prefetchBytes=0;    // initial head+moov prefetch
+  int64_t prefetchMs=0;
+  int64_t jumpPrefetchBytes=0;
+  int64_t prevReadEnd=-1;
   OpenInterruptCtx* ictx=nullptr;
 };
 static bool localAvioInterrupted(LocalAvioState* st){
@@ -668,47 +693,188 @@ static bool localAvioInterrupted(LocalAvioState* st){
   if(dl>0&&av_gettime()>dl){st->ictx->timedOut=true;return true;}
   return false;
 }
+// PrefetchVirtualMemory resolved dynamically (Win8+; avoids
+// _WIN32_WINNT header gating). Range entry layout matches
+// WIN32_MEMORY_RANGE_ENTRY.
+struct PrefetchRange{ void* addr; SIZE_T bytes; };
+typedef BOOL (WINAPI *PrefetchVirtualMemoryFn)(HANDLE,ULONG_PTR,PrefetchRange*,ULONG);
+static PrefetchVirtualMemoryFn resolvePrefetch(){
+  static PrefetchVirtualMemoryFn fn=nullptr; static bool tried=false;
+  if(!tried){ tried=true;
+    HMODULE k=GetModuleHandleW(L"kernel32.dll");
+    if(k)fn=(PrefetchVirtualMemoryFn)GetProcAddress(k,"PrefetchVirtualMemory"); }
+  return fn;
+}
+// Sequentially warm the range starting at off, length len,
+// into the page cache. mmap:
+// PrefetchVirtualMemory + touch one byte per page IN ORDER
+// (guarantees warm; sequential fault-in lets disk readahead
+// and AV scan run sequentially instead of 3544 random faults).
+// touch=false (jump prefetch on the read path): issue the OS
+// prefetch only, never block the demuxer touching pages.
+// File fallback: sequential ReadFile into scratch, pointer
+// restored. Returns bytes covered. Interrupt-aware.
+static int64_t prefetchLocalRange(LocalAvioState& st,int64_t off,int64_t len,bool touch){
+  if(len<=0||off<0||off>=st.size)return 0;
+  len=std::min(len,st.size-off);
+  int64_t pageOff=off&~int64_t(4095);
+  int64_t pageEnd=std::min(st.size,(off+len+4095)&~int64_t(4095));
+  if(st.view){
+    if(PrefetchVirtualMemoryFn fn=resolvePrefetch()){
+      PrefetchRange r{ (void*)(st.view+pageOff),(SIZE_T)(pageEnd-pageOff) };
+      fn(GetCurrentProcess(),1,&r,0);
+    }
+    if(touch){
+      volatile uint8_t sink=0;
+      long long page=0;
+      for(int64_t p=pageOff;p<pageEnd;p+=4096,page++){
+        if((page&255)==0&&localAvioInterrupted(&st))break;
+        __try{ sink^=st.view[p]; }
+        __except(EXCEPTION_EXECUTE_HANDLER){ break; }
+      }
+      (void)sink;
+    }
+    return pageEnd-pageOff;
+  }
+  if(!touch)return 0; // fallback jump prefetch would block reads
+  std::vector<uint8_t> scratch(256*1024);
+  LARGE_INTEGER dist; dist.QuadPart=pageOff;
+  if(!SetFilePointerEx(st.h,dist,nullptr,FILE_BEGIN))return 0;
+  int64_t done=0;
+  while(done<pageEnd-pageOff){
+    if(localAvioInterrupted(&st))break;
+    DWORD want=(DWORD)std::min<int64_t>((int64_t)scratch.size(),pageEnd-pageOff-done);
+    DWORD got=0;
+    if(!ReadFile(st.h,scratch.data(),want,&got,nullptr)||got==0)break;
+    done+=got;
+  }
+  dist.QuadPart=st.pos;
+  SetFilePointerEx(st.h,dist,nullptr,FILE_BEGIN);
+  return done;
+}
+static bool readLocalAt(LocalAvioState& st,int64_t off,uint8_t* buf,int n){
+  if(off<0||off+n>st.size)return false;
+  if(st.view){
+    __try{ memcpy(buf,st.view+off,(size_t)n); }
+    __except(EXCEPTION_EXECUTE_HANDLER){ return false; }
+    return true;
+  }
+  LARGE_INTEGER dist; dist.QuadPart=off;
+  if(!SetFilePointerEx(st.h,dist,nullptr,FILE_BEGIN))return false;
+  DWORD got=0;
+  bool ok=ReadFile(st.h,buf,(DWORD)n,&got,nullptr)&&got==(DWORD)n;
+  dist.QuadPart=st.pos;
+  SetFilePointerEx(st.h,dist,nullptr,FILE_BEGIN);
+  return ok;
+}
+// Locate moov by walking top-level box headers only (ftyp /
+// free / mdat / moov: a handful of header reads, jumping over
+// mdat by its declared size). Also collects early moof ranges
+// (fMP4: moov/mvex is normally at the head, moofs scatter --
+// prefetch the first ones found within the walk cap; walking
+// thousands of segment headers cold would itself random-fault,
+// so the walk is capped and moov-at-head needs no tail walk).
+// Non-ISO-BMFF files return with moovOff=-1 (head prefetch
+// still applies). Prefetches head (4MB: probe + first packets;
+// covers faststart moov) + moov (cap 192MB) + moofs (cap
+// 64MB total), synchronously, before open_input: the demuxer
+// then jump-reads sample tables from cache. Total prefetch is
+// bounded and logged, never the whole file.
+static void prefetchLocalOpen(LocalAvioState& st){
+  if(st.size<=1024*1024)return;
+  auto t0=av_gettime();
+  std::vector<std::pair<int64_t,int64_t>> moofs;
+  int64_t off=0;
+  for(int iter=0;iter<64&&off+8<=st.size;iter++){
+    uint8_t hdr[16];
+    if(!readLocalAt(st,off,hdr,16))break;
+    uint32_t sz32=((uint32_t)hdr[0]<<24)|((uint32_t)hdr[1]<<16)|((uint32_t)hdr[2]<<8)|hdr[3];
+    char type[5]={ (char)hdr[4],(char)hdr[5],(char)hdr[6],(char)hdr[7],0 };
+    int64_t boxSize=0; int hdrLen=8;
+    if(sz32==1){ hdrLen=16;
+      for(int i=0;i<8;i++)boxSize=(boxSize<<8)|hdr[8+i];
+    }else if(sz32==0){ boxSize=st.size-off; }
+    else boxSize=sz32;
+    if(iter==0&&strcmp(type,"ftyp")&&strcmp(type,"styp")&&strcmp(type,"free")&&
+       strcmp(type,"skip")&&strcmp(type,"mdat")&&strcmp(type,"moov")&&
+       strcmp(type,"wide")&&strcmp(type,"pnot")&&strcmp(type,"moof"))
+      break; // not ISO-BMFF: head prefetch only
+    if(boxSize<hdrLen)break;
+    int64_t avail=std::min(boxSize,st.size-off);
+    if(!strcmp(type,"moov")){ st.moovOff=off; st.moovSize=avail; break; }
+    if(!strcmp(type,"moof")&&moofs.size()<32)moofs.push_back({off,avail});
+    if(off+boxSize<=off)break;
+    off+=boxSize;
+  }
+  const int64_t kHead=4*1024*1024;
+  st.prefetchBytes+=prefetchLocalRange(st,0,kHead,true);
+  if(st.moovOff>=kHead){ // faststart moov already in head range
+    st.prefetchBytes+=prefetchLocalRange(st,st.moovOff,
+      std::min<int64_t>(st.moovSize,192*1024*1024),true);
+  }
+  int64_t moofBudget=64*1024*1024;
+  for(auto& m:moofs){
+    if(moofBudget<=0)break;
+    if(m.first<kHead)continue;
+    int64_t n=prefetchLocalRange(st,m.first,std::min(m.second,moofBudget),true);
+    st.prefetchBytes+=n; moofBudget-=n;
+  }
+  st.prefetchMs=(av_gettime()-t0)/1000;
+}
 static int localAvioRead(void* opaque,uint8_t* buf,int bufSize){
   auto* st=(LocalAvioState*)opaque;
   if(localAvioInterrupted(st))return AVERROR_EXIT;
+  // Jump read outside the prefetched head/moov ranges (mkv
+  // cues at tail, user seek): issue a 1MB OS prefetch ahead so
+  // the following scattered faults become sequential page-in.
+  // API-only (no touch) so the demuxer never blocks here;
+  // capped total, sequential playback reads never trigger it.
+  if(st->view&&st->prevReadEnd>=0&&llabs(st->pos-st->prevReadEnd)>64*1024&&
+     st->jumpPrefetchBytes<128*1024*1024&&
+     !(st->moovOff>=0&&st->pos>=st->moovOff&&st->pos<st->moovOff+st->moovSize)&&
+     st->pos>=4*1024*1024){
+    st->jumpPrefetchBytes+=prefetchLocalRange(*st,st->pos,1024*1024,false);
+  }
   if(st->view){
     if(st->pos>=st->size)return AVERROR_EOF;
     int64_t avail=st->size-st->pos;
     int n=(int)std::min<int64_t>(bufSize,avail);
     __try{ memcpy(buf,st->view+st->pos,(size_t)n); }
     __except(EXCEPTION_EXECUTE_HANDLER){ return AVERROR_EOF; }
-    st->pos+=n; st->bytesRead+=n;
+    st->pos+=n; st->bytesRead+=n; st->prevReadEnd=st->pos;
     return n;
   }
   DWORD got=0;
   if(!ReadFile(st->h,buf,(DWORD)bufSize,&got,nullptr)){
     return GetLastError()==ERROR_HANDLE_EOF?AVERROR_EOF:AVERROR(EIO);
   }
-  st->bytesRead+=got;
+  st->bytesRead+=got; st->pos+=got; st->prevReadEnd=st->pos;
   return got==0?AVERROR_EOF:(int)got;
 }
 static int64_t localAvioSeek(void* opaque,int64_t offset,int whence){
   auto* st=(LocalAvioState*)opaque;
-  if(whence==AVSEEK_SIZE)return st->size>0?st->size:-1;
+  if(whence==AVSEEK_SIZE){ st->querySeekCount++;
+    return st->size>0?st->size:-1; }
   if(localAvioInterrupted(st))return -1;
   int w=whence&~AVSEEK_FORCE;
   int64_t base=0;
   if(w==SEEK_SET)base=0;
-  else if(w==SEEK_CUR)base=st->view?st->pos:-1;
+  else if(w==SEEK_CUR)base=st->pos;
   else if(w==SEEK_END)base=st->size;
   else return -1;
-  if(st->view){
-    int64_t np=base+offset;
-    if(np<0)return -1;
-    st->pos=np; st->seekCount++;
-    return np;
-  }
-  DWORD method=w==SEEK_CUR?FILE_CURRENT:(w==SEEK_END?FILE_END:FILE_BEGIN);
-  LARGE_INTEGER dist; dist.QuadPart=offset;
-  LARGE_INTEGER pos;
-  if(!SetFilePointerEx(st->h,dist,&pos,method))return -1;
+  int64_t np=base+offset;
+  if(np<0)return -1;
+  // Distinguish true jumps from tell/same-position queries:
+  // seekCount=3544 in the user log mixed both; realSeek is
+  // the random-fault count that actually costs cold time.
+  if(np==st->pos)st->querySeekCount++; else st->realSeekCount++;
   st->seekCount++;
-  return (int64_t)pos.QuadPart;
+  if(st->view){ st->pos=np; return np; }
+  LARGE_INTEGER dist; dist.QuadPart=np;
+  LARGE_INTEGER pos;
+  if(!SetFilePointerEx(st->h,dist,&pos,FILE_BEGIN))return -1;
+  st->pos=(int64_t)pos.QuadPart;
+  return st->pos;
 }
 static void closeLocalAvio(LocalAvioState& st){
   if(st.view){UnmapViewOfFile(st.view);st.view=nullptr;}
@@ -742,6 +908,9 @@ static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOCon
   // size for the file-IO fallback: cold jump-reads amplify
   // there too, and sequential playback throughput is unaffected
   // in practice (OS readahead + cheap small reads).
+  // Sequentially warm head+moov before the demuxer jump-reads
+  // sample tables (3544 scattered faults = 41s cold, see above).
+  prefetchLocalOpen(st);
   const int kAvioBuf=4*1024;
   unsigned char* buf=(unsigned char*)av_malloc(kAvioBuf+64); // +padding libav may over-read
   if(!buf){closeLocalAvio(st);return false;}
@@ -820,6 +989,10 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       // seeks.
       av_dict_set(&opt,"analyzeduration",bigProbe?"5000000":"1000000",0);
       av_dict_set(&opt,"probesize",bigProbe?"5242880":"1048576",0);
+      // Chapters are not used by the UI; parsing them can add
+      // extra index jump-reads on cold open. Duration/seek are
+      // unaffected (track tables, not chapter table).
+      av_dict_set(&opt,"ignore_chapters","1",0);
     }else{
       av_dict_set(&opt,"reconnect","1",0);
       av_dict_set(&opt,"reconnect_delay_max","2",0);
@@ -853,8 +1026,10 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       if(dot!=std::string::npos&&(slash==std::string::npos||dot>slash)&&url.size()-dot<=10)
         ext=url.substr(dot+1);
       for(char&ch:ext)if(!isalnum((unsigned char)ch)&&ch!='+'&&ch!='-')ch='_';
-      char b[224];snprintf(b,sizeof b,"step open ext=%s pathBytes=%zu local=%d relay=%d attempt=%d avio=%s",
-        ext.c_str(),url.size(),isLocal?1:0,isRelay?1:0,retries,lavioPb?(lavio.mmap?"mmap":"file"):"default");out(b); }
+      char b[320];snprintf(b,sizeof b,"step open ext=%s pathBytes=%zu local=%d relay=%d attempt=%d avio=%s moovOff=%lld moovSize=%lld prefetchMs=%lld prefetchBytes=%lld",
+        ext.c_str(),url.size(),isLocal?1:0,isRelay?1:0,retries,lavioPb?(lavio.mmap?"mmap":"file"):"default",
+        (long long)lavio.moovOff,(long long)lavio.moovSize,
+        (long long)lavio.prefetchMs,(long long)lavio.prefetchBytes);out(b); }
     auto openT0=av_gettime();
     // Open+find deadline is ONLY an anti-wedge guard now: local
     // and relay 60s, direct network 15s (rw_timeout already
@@ -874,10 +1049,14 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     const AVInputFormat* fmt=isRelay?av_find_input_format("mpegts"):nullptr;
     int openErr=avformat_open_input(&ic,url.c_str(),fmt,&opt);
     av_dict_free(&opt);
-    {char b[256];snprintf(b,sizeof b,"step open_input done openMs=%lld err=%d timeout=%d avio=%s bytesRead=%lld seekCount=%lld fileSize=%lld",
+    {char b[384];snprintf(b,sizeof b,"step open_input done openMs=%lld err=%d timeout=%d avio=%s bytesRead=%lld seekCount=%lld fileSize=%lld realSeek=%lld querySeek=%lld moovOff=%lld moovSize=%lld prefetchMs=%lld prefetchBytes=%lld jumpPrefetchBytes=%lld",
       (long long)((av_gettime()-openT0)/1000),openErr,ictx.timedOut.load()?1:0,
       lavioPb?(lavio.mmap?"mmap":"file"):"default",
-      (long long)lavio.bytesRead,lavio.seekCount,(long long)lavio.size);out(b);}
+      (long long)lavio.bytesRead,lavio.seekCount,(long long)lavio.size,
+      lavio.realSeekCount,lavio.querySeekCount,
+      (long long)lavio.moovOff,(long long)lavio.moovSize,
+      (long long)lavio.prefetchMs,(long long)lavio.prefetchBytes,
+      (long long)lavio.jumpPrefetchBytes);out(b);}
     if(openErr>=0&&av_gettime()-openT0>softBudgetUs){
       // Slow open that SUCCEEDED: warn and play. Rejecting it
       // (old hard deadline) left the user with no picture after

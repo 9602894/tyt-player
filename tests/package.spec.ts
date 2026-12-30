@@ -151,6 +151,44 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('static AVBufferRef* g_hwdev=nullptr; // D3D11VA device, process-wide');
     expect(ctl).toContain('if (this.initedHwnd === hwnd)');
   });
+  it('cold-open moov sequential prefetch (user 15:37: 3544 faults, 41s)', () => {
+    const native = read('native/ijkplayer/ijkplayer_live.cpp');
+    // 4KB buffer cut bytesRead 211MB -> 14.6MB but openMs was
+    // still 40982: scattered page faults, not bandwidth. moov
+    // is located by top-level box walk and prefetched
+    // sequentially (PrefetchVirtualMemory + in-order touch)
+    // before open_input; jump reads prefetch 1MB ahead.
+    expect(native).toContain('prefetchLocalOpen(st);');
+    expect(native).toContain('PrefetchVirtualMemory');
+    expect(native).toContain('moovOff=%lld moovSize=%lld prefetchMs=%lld prefetchBytes=%lld');
+    expect(native).toContain('realSeek=%lld querySeek=%lld');
+    expect(native).toContain('jumpPrefetchBytes');
+    expect(native).toContain('av_dict_set(&opt,"ignore_chapters","1",0);');
+    // Prefetch is bounded, never the whole file.
+    expect(native).toContain('192*1024*1024');
+    expect(native).toContain('const int64_t kHead=4*1024*1024;');
+  });
+  it('保活 button after every 清空, main-process prune + persist', () => {
+    const app = read('src/renderer/App.tsx');
+    const main = read('src/main/index.ts');
+    const preload = read('src/main/preload.ts');
+    // Playlist panel: 清空 then 保活; history panel: 清空历史
+    // then 保活; recent list: 清空 then 保活.
+    const plClear = app.indexOf("savePlaylist([])}>清空</button>");
+    expect(plClear).toBeGreaterThan(-1);
+    expect(app.indexOf('>保活</button>', plClear)).toBeGreaterThan(plClear);
+    const hiClear = app.indexOf('清空历史</button>');
+    expect(hiClear).toBeGreaterThan(-1);
+    expect(app.indexOf('>保活</button>', hiClear)).toBeGreaterThan(hiClear);
+    expect((app.match(/>保活<\/button>/g) || []).length).toBe(3);
+    expect(app).toContain('pruneFeedback(r.removedPlaylist, r.removedHistory)');
+    // Judgement in main: async batched stat, directory = dead
+    // (isFile), network kept, persisted immediately.
+    expect(main).toContain("ipcMain.handle('fs:pruneDead'");
+    expect(main).toContain('(await statAsync(p)).isFile()');
+    expect(main).toContain('saveStore({ playlist: pl.kept, history: hi.kept })');
+    expect(preload).toContain("ipcRenderer.invoke('fs:pruneDead', payload)");
+  });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');
     expect(read('src/renderer/App.tsx')).toContain('不是官方 ijkplayer');
