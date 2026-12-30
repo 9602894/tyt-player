@@ -120,6 +120,9 @@ if ($pkgExe -and $samplesOk) {
     $psi2.EnvironmentVariables['TYT_CI_RESULT'] = $resultJson
     $psi2.EnvironmentVariables['TYT_CI_SHOT'] = $shotPng
     $psi2.EnvironmentVariables['TYT_NULL_AUDIO'] = '1'
+    $shotDir = Join-Path $env:TEMP 'ci-shots'
+    Remove-Item $shotDir -Recurse -Force -ErrorAction SilentlyContinue
+    $psi2.EnvironmentVariables['TYT_SCREENSHOT_DIR'] = $shotDir
     $ap = [System.Diagnostics.Process]::Start($psi2)
     if (-not $ap.WaitForExit(120000)) { try { $ap.Kill() } catch {}; Write-Host '[ci-selftest] app-host timeout' }
     $exitCode = $ap.ExitCode
@@ -133,11 +136,12 @@ if ($pkgExe -and $samplesOk) {
       $bmp = [System.Drawing.Bitmap]::FromFile($shotPng)
       # capturePage sees only the renderer chrome (native picture
       # popup is not in it; stage area is black), and the UI is
-      # dark + green by design, so a coarse distinct-color count
+      # dark + blue-accent by design, so a coarse distinct-color count
       # cannot tell a healthy UI from a blank one (CI 2026-12-30:
       # colors=8 at step 40 with the app playing fine). Sample
-      # densely and judge the chrome itself: green accent pixels
-      # (logo/play button/seek bar), light text pixels, dark-UI
+      # densely and judge the chrome itself: blue accent pixels
+      # (logo/play button/seek bar, 苹果风格 #0a84ff), light text
+      # pixels, dark-UI
       # coverage, and non-dark content in the top bar and bottom
       # controls regions (selftest pauses before capture so the
       # controls are visible). White blank fails green/dark,
@@ -150,7 +154,7 @@ if ($pkgExe -and $samplesOk) {
           $px = $bmp.GetPixel($x, $y)
           $colors[$px.ToArgb()] = 1; $sampled++
           $lum = 0.2126 * $px.R + 0.7152 * $px.G + 0.0722 * $px.B
-          if ($px.G -gt 110 -and $px.G -gt $px.R + 40 -and $px.G -gt $px.B + 40) { $green++ }
+          if ($px.B -gt 110 -and $px.B -gt $px.R + 40 -and $px.B -gt $px.G + 20) { $green++ }
           if ($px.R -gt 170 -and $px.G -gt 170 -and $px.B -gt 170) { $light++ }
           if ($lum -lt 45) { $dark++ }
           if ($lum -ge 45) {
@@ -164,7 +168,7 @@ if ($pkgExe -and $samplesOk) {
         ($colors.Count -ge 20) -and ($green -ge 30) -and ($light -ge 30) -and
         ($darkFrac -gt 0.3) -and ($darkFrac -lt 0.98) -and
         ($topContent -ge 20) -and ($bottomContent -ge 20)
-      Write-Host "[ci-selftest] screenshot $($bmp.Width)x$($bmp.Height) colors=$($colors.Count) green=$green light=$light darkFrac=$([math]::Round($darkFrac,3)) top=$topContent bottom=$bottomContent ok=$shotOk"
+      Write-Host "[ci-selftest] screenshot $($bmp.Width)x$($bmp.Height) colors=$($colors.Count) accent=$green light=$light darkFrac=$([math]::Round($darkFrac,3)) top=$topContent bottom=$bottomContent ok=$shotOk"
       $bmp.Dispose()
       Copy-Item $shotPng 'ci-smoke.png' -Force
     }

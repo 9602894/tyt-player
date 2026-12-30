@@ -1,11 +1,15 @@
-// tyt万能播放器 UI: layout/function reference is iQIYI universal
-// player (dark + green, top bar, playlist panel, bottom controls);
-// no iQIYI trademark/logo/assets are used.
+// tyt万能播放器 UI: Apple-style dark chrome (frosted translucent
+// panels, rounded corners, hairlines, restrained blue accent,
+// Apple TV / QuickTime restraint) over the proven layout: top
+// bar, playlist panel, bottom controls. Style only -- no Apple
+// trademark/logo/assets are used.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AUDIO_EXTS, MEDIA_EXTS, VIDEO_EXTS, displayName, isAudioPath, isHttpUrl, nextIndex, prevIndex, sortPlaylist } from '../shared/media';
 import { progressRatio, removeHistory, resumePosition, upsertHistory, type HistoryItem } from '../shared/history';
 import { pruneFeedback } from '../shared/prune';
 import { displayLabel, remarkOf, remarkTooltip, setRemark, type Remarks } from '../shared/remarks';
+import { addToList, createList, deleteList, listContains, migratePlaylists, renameList,
+  resolveActiveId, setListItems, type NamedPlaylist } from '../shared/playlists';
 import { cueAt, parseSrt, type Cue } from '../shared/srt';
 import { ASPECTS, SPEEDS, clampPos, formatTime, ratioOf } from '../shared/progress';
 
@@ -16,7 +20,16 @@ const EMPTY_STATE: PState = { started: false, ended: false, error: '', url: '', 
   duration: 0, seekable: false, live: false, buffered: 0, paused: false };
 
 export default function App() {
-  const [playlist, setPlaylist] = useState<string[]>([]);
+  // 多播放列表: named lists, same video may be in many. The
+  // panel shows the active list; `playlist` below is its items.
+  const [playlists, setPlaylists] = useState<NamedPlaylist[]>(
+    [{ id: 'default', name: '默认列表', items: [] }]);
+  const [activeListId, setActiveListId] = useState('default');
+  const playlist = useMemo(
+    () => playlists.find((l) => l.id === activeListId)?.items || [],
+    [playlists, activeListId]);
+  const [listEdit, setListEdit] = useState<null | { mode: 'create' | 'rename'; id?: string }>(null);
+  const [listNameText, setListNameText] = useState('');
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [prefs, setPrefs] = useState<Prefs>({ volume: 0.8, muted: false, speed: 1, aspect: 0, subtitleOn: true, playlistOpen: true });
   const [current, setCurrent] = useState<string>('');
@@ -41,14 +54,22 @@ export default function App() {
   const [remarks, setRemarks] = useState<Remarks>({});
   const [ctxMenu, setCtxMenu] = useState<null | { path: string; x: number; y: number }>(null);
   const [remarkEdit, setRemarkEdit] = useState<null | { path: string }>(null);
+  // 截图 feedback toast (path + open-folder). It lives between
+  // stage and controls, NOT over the stage: the native picture
+  // popup would cover anything drawn over the video.
+  const [toast, setToast] = useState<null | { text: string; path: string; ok: boolean }>(null);
+  const toastTimer = useRef<number | null>(null);
   const [remarkText, setRemarkText] = useState('');
 
   const stageRef = useRef<HTMLDivElement>(null);
   const hideTimer = useRef<number | null>(null);
   const restoreTimer = useRef<number | null>(null);
   const basePos = useRef({ pos: 0, at: Date.now() });
-  const stateRef = useRef({ current, playlist, history, prefs, st, fullscreen, remarks });
-  stateRef.current = { current, playlist, history, prefs, st, fullscreen, remarks };
+  const stateRef = useRef({ current, playlist, playlists, activeListId, history, prefs, st, fullscreen, remarks });
+  stateRef.current = { current, playlist, playlists, activeListId, history, prefs, st, fullscreen, remarks };
+  // List the current playback came from: auto-next follows it
+  // even if the user switches the panel to another list.
+  const playingListId = useRef('default');
   const prevVolume = useRef(0.8);
   const lastSubText = useRef('');
   const lastHistorySave = useRef(0);
@@ -67,9 +88,19 @@ export default function App() {
   const savePrefs = useCallback((p: Partial<Prefs>) => {
     setPrefs((old) => { const next = { ...old, ...p }; void window.tyt.saveStore({ prefs: next }); return next; });
   }, []);
-  const savePlaylist = useCallback((list: string[]) => {
-    setPlaylist(list); void window.tyt.saveStore({ playlist: list });
+  const savePlaylists = useCallback((lists: NamedPlaylist[], activeId?: string) => {
+    setPlaylists(lists);
+    const nextActive = resolveActiveId(lists, activeId ?? stateRef.current.activeListId);
+    setActiveListId(nextActive);
+    stateRef.current = { ...stateRef.current, playlists: lists, activeListId: nextActive,
+      playlist: lists.find((l) => l.id === nextActive)?.items || [] };
+    void window.tyt.saveStore({ playlists: lists, activePlaylistId: nextActive });
   }, []);
+  // Items of the ACTIVE list only; other lists untouched.
+  const savePlaylist = useCallback((list: string[]) => {
+    savePlaylists(setListItems(stateRef.current.playlists,
+      stateRef.current.activeListId, list));
+  }, [savePlaylists]);
   const saveHistory = useCallback((list: HistoryItem[]) => {
     setHistory(list); void window.tyt.saveStore({ history: list });
   }, []);
@@ -116,7 +147,10 @@ export default function App() {
 
   const playIndex = useCallback((idx: number) => {
     const list = stateRef.current.playlist;
-    if (idx >= 0 && idx < list.length) void play(list[idx]);
+    if (idx >= 0 && idx < list.length) {
+      playingListId.current = stateRef.current.activeListId;
+      void play(list[idx]);
+    }
   }, [play]);
   const currentIndex = useMemo(() => playlist.indexOf(current), [playlist, current]);
 
@@ -124,6 +158,7 @@ export default function App() {
     if (!paths.length) return;
     const merged = sortPlaylist([...stateRef.current.playlist, ...paths]);
     savePlaylist(merged);
+    playingListId.current = stateRef.current.activeListId;
     void play(paths[0]);
   }, [play, savePlaylist]);
 
@@ -137,10 +172,13 @@ export default function App() {
     const r = await window.tyt.pruneDead({ playlist: pl, history: hi }) as {
       playlist: string[]; history: HistoryItem[];
       removedPlaylist: number; removedHistory: number; removedPaths: string[] };
-    setPlaylist(r.playlist); setHistory(r.history);
+    // 保活作用于当前列表 only; other lists/备注库 untouched.
+    savePlaylists(setListItems(stateRef.current.playlists,
+      stateRef.current.activeListId, r.playlist));
+    setHistory(r.history);
     if (cur && r.removedPaths.includes(cur)) prunedPlaying.current = cur;
     setPruneMsg(pruneFeedback(r.removedPlaylist, r.removedHistory));
-  }, []);
+  }, [savePlaylists]);
 
   const stop = useCallback(() => {
     recordHistory(stateRef.current.current, stateRef.current.st.position, stateRef.current.st.duration);
@@ -180,11 +218,18 @@ export default function App() {
   const pendingOpen = useRef<string[][]>([]);
   useEffect(() => {
     void (async () => {
-      const store = await window.tyt.getStore() as { history: HistoryItem[]; playlist: string[]; prefs: Prefs; remarks?: Remarks };
-      setHistory(store.history || []); setPlaylist(store.playlist || []); setRemarks(store.remarks || {});
+      const store = await window.tyt.getStore() as { history: HistoryItem[]; playlist: string[];
+        prefs: Prefs; remarks?: Remarks; playlists?: NamedPlaylist[]; activePlaylistId?: string };
+      const migrated = migratePlaylists(store.playlists, store.playlist);
+      const activeId = resolveActiveId(migrated.playlists, store.activePlaylistId);
+      setHistory(store.history || []); setPlaylists(migrated.playlists);
+      setActiveListId(activeId); playingListId.current = activeId;
+      setRemarks(store.remarks || {});
       if (store.prefs) { setPrefs(store.prefs); prevVolume.current = store.prefs.volume || 0.8; }
       stateRef.current = { ...stateRef.current, history: store.history || [],
-        playlist: store.playlist || [], remarks: store.remarks || {},
+        playlists: migrated.playlists, activeListId: activeId,
+        playlist: migrated.playlists.find((l) => l.id === activeId)?.items || [],
+        remarks: store.remarks || {},
         prefs: store.prefs || stateRef.current.prefs };
       storeLoaded.current = true;
       const queued = pendingOpen.current.splice(0).flat();
@@ -209,8 +254,9 @@ export default function App() {
   useEffect(() => {
     if (!st.ended || !current) return;
     recordHistory(current, st.duration, st.duration);
-    const n = nextIndex(currentIndex, playlist.length);
-    if (n >= 0) void play(playlist[n], { resume: false });
+    const playList = playlists.find((l) => l.id === playingListId.current)?.items || playlist;
+    const n = nextIndex(playList.indexOf(current), playList.length);
+    if (n >= 0) void play(playList[n], { resume: false });
     else { setCurrent(''); void window.tyt.stop(); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [st.ended]);
@@ -263,6 +309,8 @@ export default function App() {
       setSpeed: (x: number) => { savePrefs({ speed: x }); void window.tyt.speed(x); },
       playIndex,
       remarks: () => stateRef.current.remarks,
+      playlists: () => stateRef.current.playlists,
+      activeListId: () => stateRef.current.activeListId,
     };
   }, [displayPos, playIndex, savePrefs, seekTo]);
 
@@ -287,11 +335,28 @@ export default function App() {
     pokeControls();
   };
 
+  const takeScreenshot = useCallback(async () => {
+    const { current: cur, st: s, remarks: rm } = stateRef.current;
+    if (!cur || !s.started || s.audioOnly || isAudioPath(cur)) {
+      setToast({ text: '还没有画面，先播放视频再截图', path: '', ok: false });
+      return;
+    }
+    const r = await window.tyt.screenshot(displayLabel(cur, rm)) as {
+      ok: boolean; path: string; width: number; height: number; error: string };
+    setToast(r.ok
+      ? { text: `截图已保存 ${r.width}x${r.height}：${r.path}`, path: r.path, ok: true }
+      : { text: r.error || '截图失败', path: '', ok: false });
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 8000);
+  }, []);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.code === 'Space') { e.preventDefault(); togglePause(); }
+      if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+        e.preventDefault(); void takeScreenshot(); }
+      else if (e.code === 'Space') { e.preventDefault(); togglePause(); }
       else if (e.key === 'ArrowRight') void seekTo(displayPos + 10);
       else if (e.key === 'ArrowLeft') void seekTo(displayPos - 10);
       else if (e.key === 'ArrowUp') { e.preventDefault(); changeVolume(Math.min(1, prefs.volume + 0.1)); }
@@ -303,7 +368,7 @@ export default function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [displayPos, fullscreen, prefs.volume, togglePause, seekTo, setFullscreenUi]);
+  }, [displayPos, fullscreen, prefs.volume, togglePause, seekTo, setFullscreenUi, takeScreenshot]);
 
   const changeVolume = (v: number) => {
     if (v > 0) prevVolume.current = v;
@@ -336,7 +401,7 @@ export default function App() {
   // state, so the effect below always restores. Click handlers
   // additionally pre-hide before showing the modal so there is
   // not even a one-frame covered flash.
-  useEffect(() => { void window.tyt.setModal(urlOpen || !!about || !!remarkEdit); }, [urlOpen, about, remarkEdit]);
+  useEffect(() => { void window.tyt.setModal(urlOpen || !!about || !!remarkEdit || !!listEdit); }, [urlOpen, about, remarkEdit, listEdit]);
   const openUrlModal = async () => { await window.tyt.setModal(true); setUrlOpen(true); };
   const openAbout = async () => {
     const a = await window.tyt.about() as Record<string, string>;
@@ -354,7 +419,7 @@ export default function App() {
     e.preventDefault(); e.stopPropagation();
     setCtxMenu({ path,
       x: Math.max(8, Math.min(e.clientX, window.innerWidth - 176)),
-      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 120)) });
+      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 320)) });
   };
   useEffect(() => {
     if (!ctxMenu) return;
@@ -372,6 +437,22 @@ export default function App() {
     setRemarkText(remarkOf(stateRef.current.remarks, path));
     await window.tyt.setModal(true); // pre-hide picture, no covered flash
     setRemarkEdit({ path });
+  };
+  const openListEditor = async (mode: 'create' | 'rename') => {
+    setListNameText(mode === 'rename'
+      ? (playlists.find((l) => l.id === activeListId)?.name || '') : '');
+    await window.tyt.setModal(true);
+    setListEdit({ mode, id: activeListId });
+  };
+  const saveListEdit = () => {
+    if (!listEdit) return;
+    if (listEdit.mode === 'create') {
+      const next = createList(stateRef.current.playlists, listNameText);
+      savePlaylists(next, next[next.length - 1].id);
+    } else if (listEdit.id) {
+      savePlaylists(renameList(stateRef.current.playlists, listEdit.id, listNameText));
+    }
+    setListEdit(null);
   };
   const saveRemarkEdit = () => {
     if (!remarkEdit) return;
@@ -469,6 +550,14 @@ export default function App() {
               </div>
             )}
           </div>
+          {toast && !fullscreen && (
+            <div className={`toast${toast.ok ? '' : ' err'}`} role="status">
+              <span className="toast-text" title={toast.text}>{toast.text}</span>
+              {toast.path && <button className="link"
+                onClick={() => void window.tyt.showInFolder(toast.path)}>打开所在文件夹</button>}
+              <button className="link" onClick={() => setToast(null)}>关闭</button>
+            </div>
+          )}
           {fullscreen && restoreVisible && (
             <button className="restore" onClick={() => setFullscreenUi(false)}>⛶ 退出全屏</button>
           )}
@@ -488,7 +577,8 @@ export default function App() {
                   onClick={() => playIndex(nextIndex(currentIndex, playlist.length))}>⏭</button>
                 <button title="停止" onClick={stop} disabled={!playing}>⏹</button>
                 <span className="time">{formatTime(seekDrag ?? displayPos)} / {duration > 0 ? formatTime(duration) : (st.live ? '直播' : '--:--')}</span>
-                <span className="now-name" title={playing ? remarkTooltip(current, remarks) : ''}>{playing ? displayLabel(current, remarks) : ''}</span>
+                <span className="now-name" title={playing ? remarkTooltip(current, remarks) : ''}
+                  onContextMenu={(e) => { if (playing) openCtxMenu(e, current); }}>{playing ? displayLabel(current, remarks) : ''}</span>
                 <span className="spacer" />
                 <button title={prefs.muted ? '恢复声音' : '静音'} onClick={toggleMute}>{prefs.muted || prefs.volume === 0 ? '🔇' : '🔊'}</button>
                 <input className="volume" type="range" min={0} max={1} step={0.01}
@@ -511,6 +601,9 @@ export default function App() {
                 }}>加载字幕</button>
                 <button title="播放列表" className={prefs.playlistOpen ? 'active' : ''}
                   onClick={() => savePrefs({ playlistOpen: !prefs.playlistOpen })}>☰ 列表</button>
+                <button title="截图 (Ctrl+S)：保存当前画面到图片/tyt-player，带字幕"
+                  disabled={!playing || !st.started || !!st.audioOnly || (playing && isAudioPath(current))}
+                  onClick={() => void takeScreenshot()}>📷 截图</button>
                 <button title="全屏 (F / 双击画面)" onClick={() => setFullscreenUi(true)}>⛶</button>
               </div>
             </div>
@@ -524,6 +617,24 @@ export default function App() {
             </div>
             {panelTab === 'list' ? (
               <>
+                <div className="list-switcher">
+                  <select className="list-select" title={playlists.find((l) => l.id === activeListId)?.name || ''}
+                    value={activeListId}
+                    onChange={(e) => savePlaylists(stateRef.current.playlists, e.target.value)}>
+                    {playlists.map((l) => (
+                      <option key={l.id} value={l.id} title={l.name}>{l.name} ({l.items.length})</option>
+                    ))}
+                  </select>
+                  <button title="新建列表" onClick={() => void openListEditor('create')}>＋新建</button>
+                  <button title="重命名当前列表" onClick={() => void openListEditor('rename')}>重命名</button>
+                  <button title={playlists.length <= 1 ? '至少保留一个列表' : '删除当前列表（不删视频文件和备注）'}
+                    disabled={playlists.length <= 1}
+                    onClick={() => {
+                      const r = deleteList(stateRef.current.playlists,
+                        stateRef.current.activeListId, stateRef.current.activeListId);
+                      savePlaylists(r.playlists, r.activeId);
+                    }}>删除列表</button>
+                </div>
                 <div className="panel-actions">
                   <button onClick={async () => {
                     const files = await window.tyt.openFiles() as string[];
@@ -586,6 +697,33 @@ export default function App() {
               setCtxMenu(null);
             }}>清除备注</button>
           )}
+          <div className="ctx-sep" />
+          <div className="ctx-head">添加到列表</div>
+          {playlists.map((l) => {
+            const has = listContains(playlists, l.id, ctxMenu.path);
+            return (
+              <button key={l.id} disabled={has} title={l.name}
+                onClick={() => {
+                  savePlaylists(addToList(stateRef.current.playlists, l.id, ctxMenu.path));
+                  setCtxMenu(null);
+                }}>{has ? '✓ ' : ''}<span className="ctx-list-name">{l.name}</span></button>
+            );
+          })}
+        </div>
+      )}
+      {listEdit && (
+        <div className="modal-mask" onClick={() => setListEdit(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h3>{listEdit.mode === 'create' ? '新建列表' : '重命名列表'}</h3>
+            <input autoFocus placeholder="列表名（无长度限制）"
+              value={listNameText} onChange={(e) => setListNameText(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') saveListEdit();
+                else if (e.key === 'Escape') setListEdit(null); }} />
+            <div className="modal-actions">
+              <button onClick={() => setListEdit(null)}>取消</button>
+              <button className="primary" onClick={saveListEdit}>保存</button>
+            </div>
+          </div>
         </div>
       )}
       {remarkEdit && (
@@ -630,6 +768,7 @@ export default function App() {
             <p>网络：{proxyInfo}（自动跟随 Windows 系统代理，本地文件不走代理）</p>
             <p>数据目录：{about.dataDir}（卸载保留历史/播放列表）</p>
             <p>诊断日志：{about.logsDir}\player.log（播放卡顿时可直接回传）</p>
+            <p>截图：播放中点「📷 截��」或按 Ctrl+S，当前画面按视频原始分辨率存为 PNG 到图片/tyt-player，文件名带片名（备注优先）和时间；外挂字幕正在显示时会一并截入。</p>
             <div className="modal-actions">
               <button onClick={() => void window.tyt.openLogDir()}>打开日志目录</button>
               <button className="primary" onClick={() => setAbout(null)}>关闭</button>

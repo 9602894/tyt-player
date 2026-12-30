@@ -12,6 +12,7 @@
 // JS API: init(parentHwnd,hidden,cb) load(url,profile,seekSec,proxy)
 // rect(x,y,w,h) show() hide() mute(0/1) volume(v) pause(0/1)
 // speed(x) aspect(mode) subtitle(text) seek(sec) position()
+// screenshot(pathUtf8)->"ok WxH"|"err msg" (native frame PNG)
 // stop() dispose(); cb: hwnd/started/first-audio/perf/error/ended.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -168,6 +169,16 @@ static void placeWindow(bool sync=false){
 // .srt cues must be drawn natively). Mouse-transparent, no focus.
 static HWND g_subHwnd=nullptr;
 static std::mutex g_subMtx; static std::wstring g_subText;
+// Last presented frame (ref clone, cheap for hw frames) kept for
+// 截图: screenshot encodes this native frame at video resolution,
+// never a window capture. Replaced on every presented frame,
+// cleared on load/stop/dispose so a stale file's frame can never
+// be saved. Paused playback keeps it, so pause-then-shoot works.
+static std::mutex g_lastMtx; static AVFrame* g_lastFrame=nullptr;
+static void clearLastFrame(){
+  std::lock_guard<std::mutex>lk(g_lastMtx);
+  if(g_lastFrame)av_frame_free(&g_lastFrame);
+}
 static void drawSubtitle(){
   if(!g_subHwnd||!IsWindow(g_subHwnd))return;
   RECT rr;{std::lock_guard<std::mutex>lk(g_mtx);rr=g_rect;}
@@ -558,6 +569,9 @@ struct VideoRenderer{
 static VideoRenderer g_presenter;
 static bool renderFrame(AVFrame* fr,bool vsync){
   if(!fr||!g_hwnd||!IsWindow(g_hwnd))return false; auto rt0=av_gettime();
+  { AVFrame* c=av_frame_clone(fr);
+    if(c){ std::lock_guard<std::mutex>lk(g_lastMtx);
+      if(g_lastFrame)av_frame_free(&g_lastFrame); g_lastFrame=c; } }
   RECT rc; GetClientRect(g_hwnd,&rc);
   if(rc.right>0&&rc.bottom>0){
     std::lock_guard<std::mutex>plk(g_presenter.m);
@@ -2405,6 +2419,7 @@ static napi_value jsLoadImpl(napi_env env,napi_callback_info info){ nlog("jsLoad
   // duration/seekable while this one is still opening.
   g_durSec=-1; g_seekable=0; g_posSec=seekSec>0?seekSec:0;
   {std::lock_guard<std::mutex>lk(g_subMtx); g_subText.clear();}
+  clearLastFrame(); // new source: old frame must not be screenshot
   // Async stop+play on a loader thread: joining old threads on the
   // main thread froze the UI on every channel switch. Loader does
   // not join the player (that held g_loadMtx for all playback and
@@ -2551,7 +2566,143 @@ static napi_value jsSubtitle(napi_env env,napi_callback_info info){
   drawSubtitle();
   napi_value r; napi_get_undefined(env,&r); return r;
 }
+// ---- 截图: encode the last presented native frame as PNG ----
+// Runs on the JS thread from a ref clone, so playback/render are
+// never blocked beyond the clone swap and the picture never
+// flashes. D3D11VA frames are transferred back to NV12 first.
+// Colour: sws colorspace details from the frame's own metadata
+// (BT.709 / BT.601 by colorspace, limited/full by color_range;
+// untagged HD defaults 709 limited, SD 601 limited -- the same
+// guess players make), output full-range sRGB. External .srt
+// subtitle text currently on screen IS drawn into the image
+// (bottom-centre, white with dark outline, same look as the
+// overlay); no subtitle showing -> clean frame.
+static std::string screenshotImpl(const std::string& pathUtf8){
+  AVFrame* fr=nullptr;
+  { std::lock_guard<std::mutex>lk(g_lastMtx);
+    if(g_lastFrame)fr=av_frame_clone(g_lastFrame); }
+  if(!fr)return "err no-frame";
+  AVFrame* sw=fr; AVFrame* tmp=nullptr;
+  if(fr->format==AV_PIX_FMT_D3D11){
+    tmp=av_frame_alloc(); tmp->format=AV_PIX_FMT_NV12;
+    if(av_hwframe_transfer_data(tmp,fr,0)<0){
+      av_frame_free(&tmp); av_frame_free(&fr); return "err hw-transfer"; }
+    tmp->colorspace=fr->colorspace; tmp->color_range=fr->color_range;
+    tmp->color_primaries=fr->color_primaries; tmp->color_trc=fr->color_trc;
+    sw=tmp;
+  }
+  int W=sw->width,H=sw->height;
+  if(W<=0||H<=0){ if(tmp)av_frame_free(&tmp); av_frame_free(&fr); return "err bad-size"; }
+  // BGRA working buffer (GDI subtitle draw) -> RGB24 for PNG.
+  std::vector<uint8_t> bgra((size_t)W*H*4);
+  SwsContext* sws=sws_getContext(W,H,(AVPixelFormat)sw->format,W,H,
+    AV_PIX_FMT_BGRA,SWS_BILINEAR,nullptr,nullptr,nullptr);
+  if(!sws){ if(tmp)av_frame_free(&tmp); av_frame_free(&fr); return "err sws"; }
+  int cs=sw->colorspace;
+  if(cs==AVCOL_SPC_UNSPECIFIED||cs==AVCOL_SPC_RGB)
+    cs=(H>=720)?AVCOL_SPC_BT709:AVCOL_SPC_SMPTE170M;
+  const int* inv=sws_getCoefficients(cs==AVCOL_SPC_BT709?SWS_CS_ITU709:SWS_CS_ITU601);
+  int srcRange=(sw->color_range==AVCOL_RANGE_JPEG)?1:0;
+  sws_setColorspaceDetails(sws,inv,srcRange,
+    sws_getCoefficients(SWS_CS_ITU709),1,0,1<<16,1<<16);
+  uint8_t* dst[4]={bgra.data(),nullptr,nullptr,nullptr};
+  int dstride[4]={W*4,0,0,0};
+  sws_scale(sws,sw->data,sw->linesize,0,H,dst,dstride);
+  sws_freeContext(sws);
+  if(tmp)av_frame_free(&tmp);
+  av_frame_free(&fr);
+  // Burn the on-screen external subtitle, if any.
+  std::wstring sub; { std::lock_guard<std::mutex>lk(g_subMtx); sub=g_subText; }
+  if(!sub.empty()){
+    HDC screen=GetDC(nullptr); HDC dc=CreateCompatibleDC(screen);
+    BITMAPINFO bi{}; bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth=W; bi.bmiHeader.biHeight=-H; bi.bmiHeader.biPlanes=1;
+    bi.bmiHeader.biBitCount=32; bi.bmiHeader.biCompression=BI_RGB;
+    void* bits=nullptr;
+    HBITMAP bmp=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&bits,nullptr,0);
+    if(bmp&&bits){
+      memcpy(bits,bgra.data(),bgra.size());
+      HGDIOBJ oldBmp=SelectObject(dc,bmp);
+      int fontPx=(std::max)(18,(std::min)(64,H/16));
+      HFONT font=CreateFontW(-fontPx,0,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,
+        DEFAULT_PITCH,L"Microsoft YaHei");
+      HGDIOBJ oldFont=SelectObject(dc,font);
+      SetBkMode(dc,TRANSPARENT);
+      RECT tr{(int)(W*0.06),0,(int)(W*0.94),H};
+      RECT calc=tr;
+      DrawTextW(dc,sub.c_str(),-1,&calc,DT_CENTER|DT_WORDBREAK|DT_CALCRECT);
+      int th=calc.bottom-calc.top;
+      tr.top=(std::max)(2,H-th-(int)(H*0.04)); tr.bottom=tr.top+th;
+      SetTextColor(dc,RGB(10,10,10));
+      for(int dx=-2;dx<=2;dx+=2)for(int dy=-2;dy<=2;dy+=2){
+        if(!dx&&!dy)continue; RECT o=tr; OffsetRect(&o,dx,dy);
+        DrawTextW(dc,sub.c_str(),-1,&o,DT_CENTER|DT_WORDBREAK); }
+      SetTextColor(dc,RGB(255,255,255));
+      DrawTextW(dc,sub.c_str(),-1,&tr,DT_CENTER|DT_WORDBREAK);
+      memcpy(bgra.data(),bits,bgra.size());
+      SelectObject(dc,oldFont); DeleteObject(font);
+      SelectObject(dc,oldBmp); DeleteObject(bmp);
+    }
+    DeleteDC(dc); ReleaseDC(nullptr,screen);
+  }
+  // PNG encode via libavcodec's png encoder (already linked).
+  const AVCodec* enc=avcodec_find_encoder(AV_CODEC_ID_PNG);
+  if(!enc)return "err no-png-encoder";
+  AVCodecContext* cc=avcodec_alloc_context3(enc);
+  if(!cc)return "err png-ctx";
+  cc->width=W; cc->height=H; cc->pix_fmt=AV_PIX_FMT_RGB24;
+  cc->time_base=AVRational{1,25};
+  std::string result;
+  AVFrame* rgb=av_frame_alloc(); AVPacket* pkt=av_packet_alloc();
+  if(rgb&&pkt&&avcodec_open2(cc,enc,nullptr)>=0){
+    rgb->format=AV_PIX_FMT_RGB24; rgb->width=W; rgb->height=H;
+    if(av_frame_get_buffer(rgb,0)>=0){
+      for(int y=0;y<H;y++){
+        const uint8_t* srow=bgra.data()+(size_t)y*W*4;
+        uint8_t* drow=rgb->data[0]+(size_t)y*rgb->linesize[0];
+        for(int x=0;x<W;x++){
+          drow[x*3+0]=srow[x*4+2]; drow[x*3+1]=srow[x*4+1]; drow[x*3+2]=srow[x*4+0];
+        }
+      }
+      rgb->pts=0;
+      if(avcodec_send_frame(cc,rgb)>=0&&avcodec_receive_packet(cc,pkt)>=0){
+        int wn=MultiByteToWideChar(CP_UTF8,0,pathUtf8.c_str(),(int)pathUtf8.size(),nullptr,0);
+        std::wstring wpath; if(wn>0){wpath.resize(wn);
+          MultiByteToWideChar(CP_UTF8,0,pathUtf8.c_str(),(int)pathUtf8.size(),wpath.data(),wn);}
+        HANDLE h=CreateFileW(wpath.c_str(),GENERIC_WRITE,0,nullptr,
+          CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(h!=INVALID_HANDLE_VALUE){
+          DWORD wr=0;
+          bool ok=WriteFile(h,pkt->data,(DWORD)pkt->size,&wr,nullptr)&&wr==(DWORD)pkt->size;
+          CloseHandle(h);
+          if(ok){ char b[64]; snprintf(b,sizeof b,"ok %dx%d",W,H); result=b; }
+          else result="err write";
+        }else result="err create-file";
+      }else result="err png-encode";
+    }else result="err png-frame";
+  }else result="err png-open";
+  if(pkt)av_packet_free(&pkt);
+  if(rgb)av_frame_free(&rgb);
+  avcodec_free_context(&cc);
+  char b[160]; snprintf(b,sizeof b,"screenshot %s sub=%d",result.c_str(),sub.empty()?0:1);
+  nlog(b);
+  return result;
+}
+static napi_value jsScreenshotImpl(napi_env env,napi_callback_info info){
+  size_t argc=1; napi_value argv[1]; napi_get_cb_info(env,info,&argc,argv,nullptr,nullptr);
+  std::string path; if(argc>=1)getStr(env,argv[0],path);
+  std::string r=path.empty()?"err no-path":screenshotImpl(path);
+  napi_value v; napi_create_string_utf8(env,r.c_str(),r.size(),&v); return v;
+}
+static napi_value jsScreenshot(napi_env env,napi_callback_info info){
+  __try{ return jsScreenshotImpl(env,info); }
+  __except(EXCEPTION_EXECUTE_HANDLER){ char b[128];
+    snprintf(b,sizeof(b),"SEH jsScreenshot code=0x%08lX",(unsigned long)GetExceptionCode()); nlog(b);
+    napi_value v; napi_create_string_utf8(env,"err seh",7,&v); return v; }
+}
 static napi_value jsStop(napi_env env,napi_callback_info){ nlog("jsStop");
+  clearLastFrame();
   g_hidden=true; g_muted=true; g_paused=false; g_gen++; g_seekable=0; g_posSec=-1; g_durSec=-1;
   {std::lock_guard<std::mutex>lk(g_subMtx); g_subText.clear();}
   if(g_subHwnd&&IsWindow(g_subHwnd))ShowWindow(g_subHwnd,SW_HIDE);
@@ -2563,6 +2714,7 @@ static napi_value jsStop(napi_env env,napi_callback_info){ nlog("jsStop");
 }
 static napi_value jsDispose(napi_env env,napi_callback_info){
   if(g_disposed.exchange(true)){napi_value r0;napi_get_undefined(env,&r0);return r0;}
+  clearLastFrame();
   g_quit=true; g_gen++;
   {std::lock_guard<std::mutex>lk(g_loadMtx); stopPlayer(false);}
   {std::lock_guard<std::mutex>lk(g_wasMtx); g_wasObj.shutdown();}
@@ -2604,7 +2756,8 @@ static napi_value InitImpl(napi_env env,napi_value exports){
   FnDef fns[]={{"init",jsInit},{"load",jsLoad},{"rect",jsRect},{"show",jsShow},
             {"hide",jsHide},{"mute",jsMute},{"volume",jsVolume},{"pause",jsPause},
             {"speed",jsSpeed},{"aspect",jsAspect},{"subtitle",jsSubtitle},
-            {"seek",jsSeek},{"position",jsPosition},{"stop",jsStop},{"dispose",jsDispose}};
+            {"seek",jsSeek},{"position",jsPosition},{"screenshot",jsScreenshot},
+            {"stop",jsStop},{"dispose",jsDispose}};
   int ok=0; for(auto&f:fns) if(registerOne(env,exports,f)) ok++;
   char b[128];snprintf(b,sizeof(b),"napi exports ok=%d/%zu ver=%u",ok,sizeof(fns)/sizeof(fns[0]),ver);nlog(b);
   return exports;

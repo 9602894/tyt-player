@@ -1,6 +1,6 @@
 // tyt万能播放器 main process: one window, ijkplayer kernel in-process.
-import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, session, shell } from 'electron';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { stat as statAsync } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { PlayerController, type PlayerRect } from './player/PlayerController';
@@ -12,6 +12,7 @@ import { extOf, isNetworkUrl, isPlaylistPath, isScannableMediaPath, isSubtitlePa
   AUDIO_EXTS, MEDIA_EXTS, PLAYLIST_EXTS, VIDEO_EXTS } from '../shared/media';
 import { subtitleCandidates } from '../shared/srt';
 import { pruneDeadHistory, pruneDeadPaths } from '../shared/prune';
+import { shotFileName } from '../shared/screenshot';
 import type { HistoryItem } from '../shared/history';
 
 declare const BUILD_SHA: string;
@@ -69,7 +70,7 @@ function expandPaths(paths: string[]): string[] {
 function createWindow(): void {
   win = new BrowserWindow({
     width: 1180, height: 720, minWidth: 760, minHeight: 480,
-    title: 'tyt万能播放器', backgroundColor: '#14161a', show: false,
+    title: 'tyt万能播放器', backgroundColor: '#0b0b0f', show: false,
     autoHideMenuBar: true,
     webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false },
   });
@@ -187,7 +188,10 @@ ipcMain.handle('fs:pruneDead', async (_e, payload: { playlist?: unknown; history
   const alive = (p: string) => aliveSet.has(p);
   const pl = pruneDeadPaths(playlist, alive);
   const hi = pruneDeadHistory(history, alive);
-  saveStore({ playlist: pl.kept, history: hi.kept });
+  // History persists here; the pruned playlist is applied by
+  // the renderer to the ACTIVE list only (多播放列表: 保活 must
+  // not touch other lists), which then saves playlists.
+  saveStore({ history: hi.kept });
   controller.logLine(`保活：播放列表删 ${pl.removed.length} 条，历史删 ${hi.removed.length} 条（共查 ${locals.length} 个本地路径）`);
   return { playlist: pl.kept, history: hi.kept,
     removedPlaylist: pl.removed.length, removedHistory: hi.removed.length,
@@ -221,6 +225,31 @@ ipcMain.handle('player:mute', (_e, m: boolean) => controller.setMuted(!!m));
 ipcMain.handle('player:speed', (_e, x: number) => controller.setSpeed(Number(x) || 1));
 ipcMain.handle('player:aspect', (_e, mode: number) => controller.setAspect(Number(mode) || 0));
 ipcMain.handle('player:subtitle', (_e, text: string) => controller.setSubtitle(String(text || '')));
+// 截图: save the native frame as PNG under <用户图片>/tyt-player
+// (auto-created), named <备注/片名>-<时间戳>.png. The renderer
+// passes the display label (remark first); sanitising and the
+// timestamp live in shared/screenshot. Same-second repeats get
+// a numeric suffix instead of overwriting.
+ipcMain.handle('player:screenshot', (_e, label: string) => {
+  try {
+    const dir = process.env.TYT_SCREENSHOT_DIR
+      || join(app.getPath('pictures'), 'tyt-player');
+    mkdirSync(dir, { recursive: true });
+    let file = join(dir, shotFileName(String(label || '截图'), new Date()));
+    for (let n = 2; existsSync(file); n++) {
+      file = join(dir, shotFileName(String(label || '截图'), new Date())
+        .replace(/\.png$/, `-${n}.png`));
+    }
+    const r = controller.screenshot(file);
+    return { ...r, path: r.ok ? file : '', dir };
+  } catch (e) {
+    return { ok: false, width: 0, height: 0, path: '', dir: '',
+      error: `截图失败（${e instanceof Error ? e.message : String(e)}）` };
+  }
+});
+ipcMain.handle('app:showInFolder', (_e, path: string) => {
+  if (path) shell.showItemInFolder(String(path));
+});
 ipcMain.handle('win:fullscreen', (_e, on: boolean) => { win?.setFullScreen(!!on); });
 
 // ---- CI self-test (TYT_CI_SELFTEST=1): drive the REAL packaged app
@@ -341,6 +370,73 @@ async function runSelfTest(): Promise<void> {
         await new Promise((r) => setTimeout(r, 200));
       }
       steps.push('remark-restore:ok');
+    }
+    // 多播放列表 (user 2026-12-30 18:51): create a list via the
+    // real UI (panel switches to it, empty), switch back to the
+    // first list (item returns), then right-click the item and
+    // 添加到列表 the new list -- same video now in two lists.
+    await js(`[...document.querySelectorAll('button')]
+      .find((b) => b.textContent === '＋新建')?.click()`);
+    await waitFor(`!!document.querySelector('.modal input')`, 10000, 'lists-editor');
+    await js(`(() => { const input = document.querySelector('.modal input');
+      const desc = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype, 'value');
+      if (desc && desc.set) desc.set.call(input, 'CI列表');
+      else input.value = 'CI列表';
+      input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await js(`[...document.querySelectorAll('.modal button')]
+      .find((b) => b.textContent === '保存')?.click()`);
+    await waitFor(`!document.querySelector('.modal') &&
+      window.__tyt.playlists().some((l) => l.name === 'CI列表') &&
+      window.__tyt.activeListId() ===
+        window.__tyt.playlists().find((l) => l.name === 'CI列表').id &&
+      !document.querySelector('.panel-item')`, 10000, 'lists-create');
+    await js(`(() => { const sel = document.querySelector('.list-select');
+      const first = window.__tyt.playlists()[0];
+      const desc = Object.getOwnPropertyDescriptor(
+        window.HTMLSelectElement.prototype, 'value');
+      if (desc && desc.set) desc.set.call(sel, first.id);
+      else sel.value = first.id;
+      sel.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await waitFor(`!!document.querySelector('.panel-item') &&
+      window.__tyt.activeListId() === window.__tyt.playlists()[0].id`,
+      10000, 'lists-switch');
+    await js(`(() => { const item = document.querySelector('.panel-item');
+      const r = item.getBoundingClientRect();
+      item.dispatchEvent(new MouseEvent('contextmenu',
+        { bubbles: true, clientX: r.right - 10, clientY: r.top + 10 })); })()`);
+    await waitFor(`!!document.querySelector('.ctx-menu')`, 10000, 'lists-menu');
+    await js(`[...document.querySelectorAll('.ctx-menu button')]
+      .find((b) => b.textContent.includes('CI列表'))?.click()`);
+    await waitFor(`(() => { const lists = window.__tyt.playlists();
+      const ci = lists.find((l) => l.name === 'CI列表');
+      return ci && ci.items.length === 1 && lists[0].items.length >= 1 &&
+        ci.items[0] === lists[0].items[0]; })()`, 10000, 'lists-add');
+    // 截图 feature (user 2026-12-30 18:50): click the real
+    // 截图 button while playing; a PNG of the native frame must
+    // land in TYT_SCREENSHOT_DIR at the video's own resolution
+    // (CI sample is 640x360 testsrc2) and not be black. Toast
+    // feedback must show the saved path.
+    await js(`document.querySelector('button[title*="截图"]')?.click()`);
+    await waitFor(`!!document.querySelector('.toast')`, 10000, 'shot-toast');
+    {
+      const dir = process.env.TYT_SCREENSHOT_DIR || '';
+      const files = dir && existsSync(dir)
+        ? readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.png')) : [];
+      if (files.length !== 1) throw new Error(`shot files=${files.join(',')}`);
+      const img = nativeImage.createFromPath(join(dir, files[0]));
+      const size = img.getSize();
+      if (size.width !== 640 || size.height !== 360)
+        throw new Error(`shot size=${size.width}x${size.height} want 640x360`);
+      const bmp = img.toBitmap();
+      let nonBlack = 0, sampled = 0;
+      for (let i = 0; i + 3 < bmp.length; i += 4 * 97) {
+        sampled++;
+        if (bmp[i] > 24 || bmp[i + 1] > 24 || bmp[i + 2] > 24) nonBlack++;
+      }
+      if (!(sampled > 0 && nonBlack / sampled > 0.3))
+        throw new Error(`shot mostly black ${nonBlack}/${sampled}`);
+      steps.push(`shot-png:${size.width}x${size.height}`);
     }
     // Screenshot with controls forced visible: pause (controls stay
     // shown while paused) + mousemove poke. capturePage cannot see

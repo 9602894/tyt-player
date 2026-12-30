@@ -62,6 +62,7 @@ interface LibavAddon {
   show(): void; hide(): void; mute(muted: boolean): void; volume(v: number): void;
   pause?(paused: boolean): void; speed?(x: number): void;
   aspect?(mode: number): void; subtitle?(text: string): void;
+  screenshot?(path: string): string;
   stop(): void; dispose(): void;
 }
 export interface PlayerState {
@@ -1215,6 +1216,33 @@ export class PlayerController {
   setSpeed(x: number): void { try { this.addon?.speed?.(x); } catch { /* ignore */ } this.L(`倍速 ${x}`); }
   setAspect(mode: number): void { try { this.addon?.aspect?.(mode); } catch { /* ignore */ } }
   setSubtitle(text: string): void { try { this.addon?.subtitle?.(text); } catch { /* ignore */ } }
+  // 截图: native encodes the last presented frame (video
+  // resolution, subtitle burned in when showing) to PNG at
+  // filePath. Synchronous on the main thread but only a frame
+  // clone + one PNG encode; render/playback threads untouched,
+  // picture never flashes. Returns size or a plain reason.
+  screenshot(filePath: string): { ok: boolean; width: number; height: number; error: string } {
+    if (!this.addon?.screenshot) return { ok: false, width: 0, height: 0, error: '内核未加载' };
+    if (!this.url || !this.started) return { ok: false, width: 0, height: 0, error: '还没有画面，先播放视频' };
+    if (this.audioOnly) return { ok: false, width: 0, height: 0, error: '纯音频没有画面可截' };
+    try {
+      const r = String(this.addon.screenshot(filePath) || '');
+      const m = /^ok (\d+)x(\d+)$/.exec(r);
+      if (m) { this.L(`截图已保存 ${filePath} ${m[1]}x${m[2]}`);
+        return { ok: true, width: Number(m[1]), height: Number(m[2]), error: '' }; }
+      const reasons: Record<string, string> = {
+        'err no-frame': '还没有画面，先播放视频',
+        'err hw-transfer': '硬解画面拷回失败',
+        'err create-file': '保存路径无法创建文件',
+        'err write': '写入截图文件失败',
+      };
+      const error = reasons[r] || `截图失败（${r || '无返回'}）`;
+      this.L(`截图失败 ${r} -> ${filePath}`);
+      return { ok: false, width: 0, height: 0, error };
+    } catch (e) {
+      return { ok: false, width: 0, height: 0, error: `截图失败（${e instanceof Error ? e.message : String(e)}）` };
+    }
+  }
   setRect(rect: PlayerRect): void {
     this.rect = rect;
     // Immediate (deduped): the 200ms throttle made fullscreen

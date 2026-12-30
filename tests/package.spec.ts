@@ -249,7 +249,9 @@ describe('product identity + single ijkplayer kernel', () => {
     // (isFile), network kept, persisted immediately.
     expect(main).toContain("ipcMain.handle('fs:pruneDead'");
     expect(main).toContain('(await statAsync(p)).isFile()');
-    expect(main).toContain('saveStore({ playlist: pl.kept, history: hi.kept })');
+    // Multi-list: main persists history; pruned items are applied
+    // by the renderer to the ACTIVE list only.
+    expect(main).toContain('saveStore({ history: hi.kept })');
     expect(preload).toContain("ipcRenderer.invoke('fs:pruneDead', payload)");
   });
   it('modal dialogs not covered by native picture (user 15:53 添加文件被画面挡住)', () => {
@@ -268,7 +270,7 @@ describe('product identity + single ijkplayer kernel', () => {
     // Renderer modals report open/close; click handlers pre-hide.
     expect(main).toContain("ipcMain.handle('player:modal'");
     expect(preload).toContain("ipcRenderer.invoke('player:modal', open)");
-    expect(app).toContain('void window.tyt.setModal(urlOpen || !!about || !!remarkEdit)');
+    expect(app).toContain('void window.tyt.setModal(urlOpen || !!about || !!remarkEdit || !!listEdit)');
     expect(app).toContain('await window.tyt.setModal(true); setUrlOpen(true);');
     // Started/seek during a modal must not re-show the picture;
     // restore re-syncs rect. Playback is not auto-paused.
@@ -316,6 +318,50 @@ describe('product identity + single ijkplayer kernel', () => {
     // Self-test failure carries renderer console + DOM snapshot.
     expect(main).toContain('result.console = consoleLines');
     expect(main).toContain('result.dom = await js');
+  });
+  it('截图 native frame PNG + Ctrl+S + toast (user 18:50)', () => {
+    const app = read('src/renderer/App.tsx');
+    const main = read('src/main/index.ts');
+    const ctl = read('src/main/player/PlayerController.ts');
+    const native = read('native/ijkplayer/ijkplayer_live.cpp');
+    expect(app).toContain('📷 截图');
+    expect(app).toContain('截图 (Ctrl+S)');
+    expect(app).toContain('打开所在文件夹');
+    expect(main).toContain("ipcMain.handle('player:screenshot'");
+    expect(main).toContain("join(app.getPath('pictures'), 'tyt-player')");
+    expect(ctl).toContain('screenshot(filePath: string)');
+    // Native: last-frame clone, hw transfer back, colorspace
+    // details, PNG encoder, subtitle burned in.
+    expect(native).toContain('g_lastFrame');
+    expect(native).toContain('av_hwframe_transfer_data(tmp,fr,0)');
+    expect(native).toContain('sws_setColorspaceDetails');
+    expect(native).toContain('AV_CODEC_ID_PNG');
+    expect(native).toContain('{"screenshot",jsScreenshot}');
+    // CI app-host clicks the real button and checks the PNG.
+    expect(main).toContain("'shot-toast'");
+    expect(main).toContain('shot-png:');
+  });
+  it('多播放列表 create/switch/rename/delete + add-to-list (user 18:51)', () => {
+    const app = read('src/renderer/App.tsx');
+    const store = read('src/main/store.ts');
+    expect(app).toContain('list-switcher');
+    expect(app).toContain('＋新建');
+    expect(app).toContain('删除列表');
+    expect(app).toContain('添加到列表');
+    expect(app).toContain('listContains(playlists, l.id, ctxMenu.path)');
+    expect(app).not.toContain('maxLength');
+    // Migration + persistence in the data store.
+    expect(store).toContain('migratePlaylists(raw.playlists, raw.playlist)');
+    expect(store).toContain('activePlaylistId');
+    const main = read('src/main/index.ts');
+    expect(main).toContain("'lists-create'");
+    expect(main).toContain("'lists-switch'");
+  });
+  it('苹果风格 UI: frosted panels, hairlines, blue accent', () => {
+    const css = read('src/renderer/styles.css');
+    expect(css).toContain('backdrop-filter');
+    expect(css).toContain('--accent: #0a84ff');
+    expect(css).not.toContain('#00be06');
   });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');
