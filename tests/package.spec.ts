@@ -362,6 +362,33 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(css).toContain('backdrop-filter');
     expect(css).toContain('--accent: #0a84ff');
     expect(css).not.toContain('#00be06');
+    // Deepened 19:12: layered materials, floating glass bar,
+    // segmented thumb, sheet radius.
+    expect(css).toContain('--mat-sidebar');
+    expect(css).toContain('--mat-popover');
+    expect(css).toContain('border-radius: 16px');
+    expect(css).toContain('border-radius: 18px');
+    expect(css).toContain('background: #636366');
+  });
+  it('列表下拉 custom popover, readable names (user 19:12)', () => {
+    const app = read('src/renderer/App.tsx');
+    const css = read('src/renderer/styles.css');
+    const main = read('src/main/index.ts');
+    // No native select for the list switcher (white-on-white).
+    expect(app).toContain('function PopSelect');
+    expect(app).toContain('pop-select-btn');
+    expect(app).not.toContain('<select className="list-select"');
+    // Click elsewhere / Esc closes; choosing closes the menu.
+    expect(app).toContain("window.addEventListener('pointerdown', down, true)");
+    expect(app).toContain("e.key === 'Escape'");
+    expect(app).toContain('props.onChange(o.value); setOpen(false)');
+    // Readable: white names on dark popover, dark native options.
+    expect(css).toContain('.pop-item');
+    expect(css).toContain('select option { background: #2c2c36; color: #f5f5f7; }');
+    // CI drives open -> hover stays -> select closes -> outside closes.
+    expect(main).toContain("'lists-dropdown-open'");
+    expect(main).toContain("'lists-dropdown-hover:ok'");
+    expect(main).toContain("'lists-dropdown-outside'");
   });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');

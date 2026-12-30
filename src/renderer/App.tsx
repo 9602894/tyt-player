@@ -19,6 +19,58 @@ interface Prefs { volume: number; muted: boolean; speed: number; aspect: number;
 const EMPTY_STATE: PState = { started: false, ended: false, error: '', url: '', position: 0,
   duration: 0, seekable: false, live: false, buffered: 0, paused: false };
 
+// Custom popover dropdown (user 2026-12-30 19:12): the native
+// <select> popup rendered white option text on a white list --
+// unreadable -- and its open/close behaviour was the OS's, not
+// ours. This is a macOS-style popover menu instead: click the
+// button to open, it stays open while the mouse moves down into
+// it (no hover-to-keep-alive), clicking anywhere else or Esc
+// closes it, and choosing an item closes the whole menu. It
+// lives inside the panel, so the native picture popup (stage
+// rect only) never covers it, even while playing.
+function PopSelect(props: { value: string; title?: string; className?: string;
+  options: { value: string; label: string; title?: string }[];
+  onChange: (value: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const down = (e: PointerEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    window.addEventListener('pointerdown', down, true);
+    window.addEventListener('keydown', key);
+    return () => { window.removeEventListener('pointerdown', down, true);
+      window.removeEventListener('keydown', key); };
+  }, [open]);
+  const cur = props.options.find((o) => o.value === props.value);
+  return (
+    <div className={`pop-select ${props.className || ''}`} ref={ref}>
+      <button type="button" className={`pop-select-btn${open ? ' open' : ''}`}
+        title={props.title} aria-haspopup="listbox" aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}>
+        <span className="pop-select-label">{cur?.label || ''}</span>
+        <span className="pop-chevron">⌄</span>
+      </button>
+      {open && (
+        <div className="pop-menu" role="listbox">
+          {props.options.map((o) => (
+            <button type="button" key={o.value} role="option"
+              aria-selected={o.value === props.value}
+              className={`pop-item${o.value === props.value ? ' selected' : ''}`}
+              title={o.title || o.label}
+              onClick={() => { props.onChange(o.value); setOpen(false); }}>
+              <span className="pop-check">{o.value === props.value ? '✓' : ''}</span>
+              <span className="pop-item-label">{o.label}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   // 多播放列表: named lists, same video may be in many. The
   // panel shows the active list; `playlist` below is its items.
@@ -618,13 +670,12 @@ export default function App() {
             {panelTab === 'list' ? (
               <>
                 <div className="list-switcher">
-                  <select className="list-select" title={playlists.find((l) => l.id === activeListId)?.name || ''}
+                  <PopSelect className="list-select"
+                    title={playlists.find((l) => l.id === activeListId)?.name || ''}
                     value={activeListId}
-                    onChange={(e) => savePlaylists(stateRef.current.playlists, e.target.value)}>
-                    {playlists.map((l) => (
-                      <option key={l.id} value={l.id} title={l.name}>{l.name} ({l.items.length})</option>
-                    ))}
-                  </select>
+                    options={playlists.map((l) => ({
+                      value: l.id, label: `${l.name} (${l.items.length})`, title: l.name }))}
+                    onChange={(id) => savePlaylists(stateRef.current.playlists, id)} />
                   <button title="新建列表" onClick={() => void openListEditor('create')}>＋新建</button>
                   <button title="重命名当前列表" onClick={() => void openListEditor('rename')}>重命名</button>
                   <button title={playlists.length <= 1 ? '至少保留一个列表' : '删除当前列表（不删视频文件和备注）'}

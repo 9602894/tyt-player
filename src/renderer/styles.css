@@ -1,76 +1,111 @@
-/* 苹果风格 UI (user 2026-12-30 18:50): macOS/iOS-style dark
-   chrome -- frosted translucent panels (backdrop blur), large
-   rounded corners, hairline separators, soft shadows, system
-   font feel, restrained iOS-dark blue accent, Apple TV /
-   QuickTime restraint. Style only: no Apple trademark/logo/
-   assets. Layout and class names unchanged from the proven UI;
-   the native picture popup still owns the stage rect only. */
+/* 苹果风格 UI (user 2026-12-30 18:50, deepened 19:12 after
+   "ui没有做到跟苹果一样"): macOS Sonoma / Apple TV / QuickTime
+   dark materials, done properly rather than recolored --
+   layered frosted materials (sidebar vs toolbar vs popover vs
+   sheet, each its own translucency + blur + saturate), unified
+   corner radii (8 control / 12 card+menu / 16 floating bar /
+   18 sheet / capsule primary), SF-style type hierarchy
+   (28 title / 17 sheet / 15 bar / 13 body / 12 secondary,
+   tight letter-spacing on headings), hairline separators,
+   segmented control with a raised thumb, white scrubber with
+   a soft-shadow knob, floating glass control bar, popover
+   menus with checkmarks and accent hover. Style only: no
+   Apple trademark/logo/assets. Layout, class names and the
+   native picture stage rect are unchanged from the proven UI.
+
+   Contrast (user 19:12 "白色看不清"): the old native <select>
+   popup drew white option text on a white OS list. The list
+   switcher is now a custom dark popover (white text on dark
+   frosted material, accent hover), remaining native selects
+   (倍速/比例) get explicit dark option colors, and secondary
+   text opacities were raised so names stay readable. */
 :root {
   --accent: #0a84ff;
   --accent-hover: #409cff;
   --text: #f5f5f7;
-  --text-2: rgba(245, 245, 247, .62);
-  --text-3: rgba(245, 245, 247, .4);
-  --hairline: rgba(255, 255, 255, .09);
-  --panel: rgba(32, 32, 38, .72);
+  --text-2: rgba(245, 245, 247, .72);
+  --text-3: rgba(245, 245, 247, .52);
+  --hairline: rgba(255, 255, 255, .10);
+  --hairline-strong: rgba(255, 255, 255, .16);
+  /* Material layers, back to front. */
+  --mat-toolbar: rgba(36, 36, 44, .66);
+  --mat-sidebar: rgba(28, 28, 36, .78);
+  --mat-bar: rgba(34, 34, 42, .72);
+  --mat-popover: rgba(46, 46, 58, .90);
+  --mat-sheet: rgba(40, 40, 50, .86);
+  --panel: var(--mat-toolbar);
   --panel-solid: #1c1c22;
-  --fill: rgba(255, 255, 255, .08);
-  --fill-hover: rgba(255, 255, 255, .14);
+  --fill: rgba(120, 120, 128, .20);
+  --fill-hover: rgba(120, 120, 128, .30);
+  --fill-active: rgba(120, 120, 128, .38);
   --radius: 12px;
+  --shadow-pop: 0 18px 48px rgba(0, 0, 0, .55), 0 2px 8px rgba(0, 0, 0, .35);
+  --shadow-sheet: 0 28px 72px rgba(0, 0, 0, .60), 0 4px 16px rgba(0, 0, 0, .40);
 }
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
 body {
   font-family: -apple-system, "SF Pro Text", "PingFang SC", "Microsoft YaHei",
     "Segoe UI", sans-serif;
+  font-size: 13px; letter-spacing: .1px;
   background: radial-gradient(120% 120% at 50% 0%, #23232c 0%, #0b0b0f 62%);
   color: var(--text); overflow: hidden;
   -webkit-font-smoothing: antialiased;
 }
 button {
   background: var(--fill); color: var(--text); border: 1px solid transparent;
-  border-radius: 9px; padding: 6px 13px; cursor: pointer; font-size: 13px;
+  border-radius: 8px; padding: 6px 13px; cursor: pointer; font-size: 13px;
   font-family: inherit; transition: background .15s ease, transform .05s ease;
 }
 button:hover:not(:disabled) { background: var(--fill-hover); }
-button:active:not(:disabled) { transform: scale(.97); }
+button:active:not(:disabled) { background: var(--fill-active); transform: scale(.97); }
 button:disabled { opacity: .35; cursor: default; }
-button.primary { background: var(--accent); color: #fff; font-weight: 600; border-radius: 980px; }
+button:focus-visible, select:focus-visible, input:focus-visible {
+  outline: none; box-shadow: 0 0 0 3px rgba(10, 132, 255, .45);
+}
+button.primary {
+  background: var(--accent); color: #fff; font-weight: 600; border-radius: 980px;
+  box-shadow: 0 4px 18px rgba(10, 132, 255, .35);
+}
 button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 button.link { background: none; border: none; color: var(--accent); padding: 2px 6px; }
 button.link:hover:not(:disabled) { background: none; color: var(--accent-hover); }
-button.active { color: var(--accent); background: rgba(10, 132, 255, .16); }
+button.active { color: var(--accent); background: rgba(10, 132, 255, .18); }
 select {
   background: var(--fill); color: var(--text); border: 1px solid transparent;
   border-radius: 8px; padding: 5px 6px; font-family: inherit; font-size: 13px;
   outline: none;
 }
 select:hover { background: var(--fill-hover); }
+/* Native dropdown lists (倍速/画面比例) must not be white-on-
+   white: explicit dark option colors (user 19:12). */
+select option { background: #2c2c36; color: #f5f5f7; }
 input[type="text"], .modal input {
-  background: rgba(255, 255, 255, .07); color: #fff;
+  background: rgba(120, 120, 128, .18); color: #fff;
   border: 1px solid var(--hairline); border-radius: 10px;
   padding: 10px 13px; width: 100%; font-size: 14px; font-family: inherit; outline: none;
 }
+input[type="text"]::placeholder, .modal input::placeholder { color: var(--text-3); }
 input[type="text"]:focus, .modal input:focus {
-  border-color: var(--accent); box-shadow: 0 0 0 3px rgba(10, 132, 255, .28);
+  border-color: var(--accent); box-shadow: 0 0 0 3px rgba(10, 132, 255, .32);
 }
-::-webkit-scrollbar { width: 8px; height: 8px; }
-::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .22); border-radius: 4px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, .34); }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .26); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, .40); }
 ::-webkit-scrollbar-track { background: transparent; }
 
 .app { display: flex; flex-direction: column; height: 100%; }
 .topbar {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 9px 16px; background: var(--panel);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
-  backdrop-filter: blur(22px) saturate(160%);
+  padding: 10px 16px; background: var(--mat-toolbar);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
   border-bottom: .5px solid var(--hairline);
 }
-.logo { font-size: 16px; font-weight: 600; letter-spacing: .2px; }
+.logo { font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
 .logo-mark { color: var(--accent); }
 .top-actions { display: flex; gap: 8px; }
-.top-actions button { border-radius: 980px; }
+.top-actions button { border-radius: 980px; padding: 6px 14px; }
 .main { flex: 1; display: flex; min-height: 0; }
 .stage-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; background: #000; }
 .stage { flex: 1; position: relative; background: #000; min-height: 0; overflow: hidden; }
@@ -78,33 +113,40 @@ input[type="text"]:focus, .modal input:focus {
 .app.fs .stage { cursor: none; }
 .restore {
   position: fixed; right: 14px; bottom: 6px; z-index: 50; height: 32px;
-  border-radius: 980px; background: var(--panel);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  backdrop-filter: blur(18px) saturate(160%);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, .45);
+  border-radius: 980px; background: var(--mat-bar);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  border: .5px solid var(--hairline-strong);
+  box-shadow: var(--shadow-pop);
 }
 
 .empty {
   position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
-  justify-content: center; gap: 10px; padding: 24px; text-align: center; overflow-y: auto;
-  background: radial-gradient(ellipse at center, #1d1d26 0%, #0b0b0f 72%);
+  justify-content: center; gap: 12px; padding: 24px; text-align: center; overflow-y: auto;
+  background: radial-gradient(ellipse at center, #1e1e28 0%, #0b0b0f 72%);
 }
-.empty-icon { font-size: 54px; color: var(--accent); line-height: 1; }
-.empty-title { font-size: 27px; font-weight: 700; letter-spacing: -.3px; }
-.empty p { color: var(--text-2); margin: 0; max-width: 640px; font-size: 13px; line-height: 1.55; }
-.empty .primary { padding: 10px 36px; font-size: 15px; }
+.empty-icon {
+  font-size: 40px; color: var(--accent); line-height: 92px;
+  width: 92px; height: 92px; border-radius: 50%;
+  background: rgba(120, 120, 128, .16);
+  border: .5px solid var(--hairline-strong);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .10), 0 12px 32px rgba(0, 0, 0, .45);
+}
+.empty-title { font-size: 28px; font-weight: 700; letter-spacing: -.5px; }
+.empty p { color: var(--text-2); margin: 0; max-width: 640px; font-size: 13px; line-height: 1.6; }
+.empty .primary { padding: 11px 38px; font-size: 15px; }
 .hint { font-size: 12px; color: var(--text-3); }
-.recent { width: min(680px, 92%); margin-top: 14px; text-align: left; }
-.recent-head { display: flex; justify-content: space-between; color: var(--text-2); font-size: 13px; margin-bottom: 6px; }
+.recent { width: min(680px, 92%); margin-top: 16px; text-align: left; }
+.recent-head { display: flex; justify-content: space-between; color: var(--text-2); font-size: 13px; font-weight: 600; margin-bottom: 8px; }
 .recent-item {
-  display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 10px;
-  background: rgba(255, 255, 255, .05); margin-bottom: 5px;
+  display: flex; align-items: center; gap: 10px; padding: 9px 13px; border-radius: 12px;
+  background: rgba(120, 120, 128, .14); margin-bottom: 6px;
   border: .5px solid var(--hairline);
 }
-.recent-item:hover { background: rgba(255, 255, 255, .09); }
-.recent-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.recent-item:hover { background: rgba(120, 120, 128, .22); }
+.recent-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; color: var(--text); }
 .recent-pos { color: var(--text-3); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.recent-bar { width: 90px; height: 4px; background: rgba(255, 255, 255, .16); border-radius: 2px; overflow: hidden; }
+.recent-bar { width: 90px; height: 4px; background: rgba(255, 255, 255, .18); border-radius: 2px; overflow: hidden; }
 .recent-bar i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
 .loading, .error-box, .audio-cover {
   position: absolute; inset: 0; display: flex; flex-direction: column;
@@ -112,28 +154,33 @@ input[type="text"]:focus, .modal input:focus {
   background: #000; z-index: 2;
 }
 .error-box { color: #ff6961; padding: 24px; text-align: center; }
-.loading-name { max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 13px; }
+.loading-name { max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); font-size: 13px; }
 .error-actions { display: flex; gap: 10px; }
 
+/* Floating glass control bar (Apple TV / QuickTime): a rounded
+   material slab floating over the black stage surround, not a
+   full-width strip glued to the window edge. */
 .controls {
-  background: var(--panel); padding: 4px 16px 12px;
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
-  backdrop-filter: blur(22px) saturate(160%);
-  border-top: .5px solid var(--hairline);
+  margin: 10px 12px 12px; padding: 6px 16px 12px;
+  background: var(--mat-bar); border-radius: 16px;
+  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(26px) saturate(180%);
+  border: .5px solid var(--hairline-strong);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, .50), inset 0 1px 0 rgba(255, 255, 255, .08);
 }
-.seek { position: relative; height: 18px; cursor: pointer; }
+.seek { position: relative; height: 20px; cursor: pointer; }
 .seek::before {
-  content: ''; position: absolute; left: 0; right: 0; top: 7px; height: 4px;
-  background: rgba(255, 255, 255, .2); border-radius: 2px; transition: height .12s ease, top .12s ease;
+  content: ''; position: absolute; left: 0; right: 0; top: 8px; height: 5px;
+  background: rgba(255, 255, 255, .22); border-radius: 3px; transition: height .12s ease, top .12s ease;
 }
-.seek:hover::before { height: 6px; top: 6px; }
+.seek:hover::before { height: 7px; top: 7px; }
 .seek.disabled { cursor: default; opacity: .5; }
-.seek-buffered { position: absolute; left: 0; top: 7px; height: 4px; background: rgba(255, 255, 255, .38); border-radius: 2px; }
-.seek-played { position: absolute; left: 0; top: 7px; height: 4px; background: var(--accent); border-radius: 2px; }
+.seek-buffered { position: absolute; left: 0; top: 8px; height: 5px; background: rgba(255, 255, 255, .38); border-radius: 3px; }
+.seek-played { position: absolute; left: 0; top: 8px; height: 5px; background: #fff; border-radius: 3px; }
 .seek-thumb {
-  position: absolute; top: 4px; width: 11px; height: 11px; border-radius: 50%;
+  position: absolute; top: 4px; width: 13px; height: 13px; border-radius: 50%;
   background: #fff; transform: translateX(-50%);
-  box-shadow: 0 1px 5px rgba(0, 0, 0, .5);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, .55);
 }
 .control-row { display: flex; align-items: center; gap: 7px; }
 .control-row button { padding: 6px 10px; border-radius: 980px; }
@@ -143,104 +190,145 @@ input[type="text"]:focus, .modal input:focus {
 }
 .play-btn:hover:not(:disabled) { background: var(--accent-hover); }
 .time { font-size: 13px; color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.now-name { font-size: 13px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px; }
+.now-name { font-size: 13px; font-weight: 500; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px; }
 .spacer { flex: 1; }
-.volume { width: 90px; -webkit-appearance: none; appearance: none; height: 4px; border-radius: 2px;
-  background: rgba(255, 255, 255, .28); outline: none; cursor: pointer; }
+.volume { width: 90px; -webkit-appearance: none; appearance: none; height: 5px; border-radius: 3px;
+  background: rgba(255, 255, 255, .30); outline: none; cursor: pointer; }
 .volume::-webkit-slider-thumb {
-  -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%;
-  background: #fff; box-shadow: 0 1px 5px rgba(0, 0, 0, .5); cursor: pointer;
+  -webkit-appearance: none; width: 15px; height: 15px; border-radius: 50%;
+  background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, .55); cursor: pointer;
 }
 
 /* 截图 feedback toast: between stage and controls (never over
    the video -- the native picture popup would cover it). */
 .toast {
-  display: flex; align-items: center; gap: 10px; padding: 8px 16px;
-  background: rgba(28, 28, 34, .88); color: var(--text); font-size: 13px;
-  -webkit-backdrop-filter: blur(20px) saturate(160%);
-  backdrop-filter: blur(20px) saturate(160%);
-  border-top: .5px solid var(--hairline);
+  display: flex; align-items: center; gap: 10px; margin: 10px 12px 0;
+  padding: 9px 16px; border-radius: 12px;
+  background: var(--mat-popover); color: var(--text); font-size: 13px;
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
+  border: .5px solid var(--hairline-strong);
+  box-shadow: var(--shadow-pop);
 }
 .toast.err { color: #ff6961; }
 .toast-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* Sidebar material: deeper and more opaque than the toolbar,
+   the way macOS sidebars sit behind the content. */
 .panel {
-  width: 300px; background: var(--panel); display: flex; flex-direction: column; min-height: 0;
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
-  backdrop-filter: blur(22px) saturate(160%);
+  width: 300px; background: var(--mat-sidebar); display: flex; flex-direction: column; min-height: 0;
+  -webkit-backdrop-filter: blur(30px) saturate(180%);
+  backdrop-filter: blur(30px) saturate(180%);
   border-left: .5px solid var(--hairline);
 }
+/* Segmented control: dark track, raised lighter thumb. */
 .panel-tabs {
-  display: flex; margin: 10px 12px 4px; padding: 3px; gap: 3px;
-  background: rgba(255, 255, 255, .07); border-radius: 10px;
+  display: flex; margin: 12px 12px 6px; padding: 2px; gap: 2px;
+  background: rgba(118, 118, 128, .24); border-radius: 9px;
 }
 .panel-tabs button {
-  flex: 1; border: none; border-radius: 8px; background: transparent;
+  flex: 1; border: none; border-radius: 7px; background: transparent;
   padding: 6px 0; color: var(--text-2); font-size: 13px;
 }
 .panel-tabs button:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
 .panel-tabs button.active {
-  color: var(--text); background: rgba(255, 255, 255, .16);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, .35); font-weight: 600;
+  color: #fff; background: #636366; font-weight: 600;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .40), inset 0 1px 0 rgba(255, 255, 255, .14);
 }
-/* 多播放列表 switcher: pick / create / rename / delete lists.
-   Long list names ellipsize in the select, full name on hover. */
+/* 多播放列表 switcher + custom popover dropdown (user 19:12):
+   click to open, stays open while the mouse moves into it,
+   click elsewhere / Esc / choosing an item closes it. Dark
+   frosted menu, white names, accent hover, checkmark on the
+   current list -- readable, unlike the old native select. */
 .list-switcher { display: flex; gap: 6px; padding: 8px 12px 2px; align-items: center; }
-.list-select { flex: 1; min-width: 0; text-overflow: ellipsis; }
 .list-switcher button { padding: 5px 8px; font-size: 12px; white-space: nowrap; }
+.pop-select { position: relative; flex: 1; min-width: 0; }
+.pop-select-btn {
+  width: 100%; display: flex; align-items: center; gap: 6px;
+  padding: 6px 10px; border-radius: 8px; text-align: left;
+  background: var(--fill); border: .5px solid var(--hairline);
+  color: var(--text); font-size: 13px; font-weight: 500;
+}
+.pop-select-btn:hover:not(:disabled) { background: var(--fill-hover); }
+.pop-select-btn.open { background: var(--fill-hover); box-shadow: 0 0 0 3px rgba(10, 132, 255, .35); }
+.pop-select-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pop-chevron { color: var(--text-2); font-size: 12px; line-height: 1; }
+.pop-menu {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 130;
+  min-width: 100%; width: max-content; max-width: 264px;
+  max-height: 46vh; overflow-y: auto;
+  background: var(--mat-popover);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+  border: .5px solid var(--hairline-strong); border-radius: 12px; padding: 5px;
+  box-shadow: var(--shadow-pop);
+  display: flex; flex-direction: column;
+}
+.pop-item {
+  background: none; border: none; text-align: left; width: 100%;
+  padding: 8px 10px; border-radius: 8px; font-size: 13px;
+  color: #fff; display: flex; align-items: center; gap: 7px;
+}
+.pop-item:hover:not(:disabled) { background: var(--accent); color: #fff; }
+.pop-item.selected { font-weight: 600; }
+.pop-check { width: 14px; flex: none; text-align: center; color: var(--accent); font-size: 12px; }
+.pop-item:hover .pop-check { color: #fff; }
+.pop-item-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .panel-actions { display: flex; gap: 6px; padding: 10px 12px; }
-.panel-actions button { flex: 1; padding: 5px 4px; font-size: 12px; border-radius: 980px; }
-.panel-list { flex: 1; overflow-y: auto; padding: 0 8px 12px; }
+.panel-actions button { flex: 1; padding: 6px 4px; font-size: 12px; border-radius: 980px; }
+.panel-list { flex: 1; overflow-y: auto; padding: 2px 8px 12px; }
 .panel-item {
   display: flex; align-items: center; gap: 8px; padding: 8px 10px;
-  border-radius: 10px; cursor: default;
+  border-radius: 9px; cursor: default; color: var(--text);
 }
-.panel-item:hover { background: rgba(255, 255, 255, .06); }
-.panel-item.current { background: rgba(10, 132, 255, .16); color: #fff; }
+.panel-item:hover { background: rgba(120, 120, 128, .18); }
+.panel-item.current { background: rgba(10, 132, 255, .24); color: #fff; }
+.panel-item.current .pname { font-weight: 600; }
 .panel-item .idx { width: 22px; text-align: center; color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
-.panel-item.current .idx { color: var(--accent); }
-.pname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.panel-item.current .idx { color: var(--accent-hover); }
+.pname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; color: var(--text); }
 .panel-empty { color: var(--text-3); font-size: 13px; text-align: center; padding: 24px 10px; }
-.prune-msg { color: var(--accent); font-size: 12px; padding: 0 12px 8px; }
+.prune-msg { color: var(--accent-hover); font-size: 12px; padding: 0 12px 8px; }
 .recent .prune-msg { padding: 0 0 6px; }
 
 .modal-mask {
   position: fixed; inset: 0; background: rgba(0, 0, 0, .45); display: flex;
   align-items: center; justify-content: center; z-index: 100;
-  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
 }
 .modal {
-  width: min(520px, 92vw); background: rgba(38, 38, 46, .82);
-  -webkit-backdrop-filter: blur(28px) saturate(170%);
-  backdrop-filter: blur(28px) saturate(170%);
-  border-radius: 16px; padding: 22px 24px;
-  border: .5px solid rgba(255, 255, 255, .14);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, .55);
+  width: min(520px, 92vw); background: var(--mat-sheet);
+  -webkit-backdrop-filter: blur(32px) saturate(180%);
+  backdrop-filter: blur(32px) saturate(180%);
+  border-radius: 18px; padding: 24px 26px;
+  border: .5px solid var(--hairline-strong);
+  box-shadow: var(--shadow-sheet), inset 0 1px 0 rgba(255, 255, 255, .10);
 }
-.modal h3 { margin: 0 0 14px; font-size: 17px; font-weight: 600; letter-spacing: -.2px; }
+.modal h3 { margin: 0 0 14px; font-size: 17px; font-weight: 600; letter-spacing: -.3px; }
 .modal p { color: var(--text-2); font-size: 13px; line-height: 1.65; word-break: break-all; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 .modal-actions button { border-radius: 980px; padding: 7px 18px; }
 
-/* Right-click menu （备注 / 添加到列表）: frosted, clamped over
-   the panel so the native picture popup (stage only) never
-   covers it. Long names ellipsize; tooltip/editor keep full. */
+/* Right-click menu （备注 / 添加到列表）: same popover material
+   as the list dropdown, clamped over the panel so the native
+   picture popup (stage only) never covers it. */
 .ctx-menu {
   position: fixed; z-index: 120; min-width: 190px; max-width: 280px;
-  background: rgba(40, 40, 48, .82);
-  -webkit-backdrop-filter: blur(24px) saturate(170%);
-  backdrop-filter: blur(24px) saturate(170%);
-  border: .5px solid rgba(255, 255, 255, .14); border-radius: 12px; padding: 5px;
-  box-shadow: 0 16px 44px rgba(0, 0, 0, .55); display: flex; flex-direction: column;
+  background: var(--mat-popover);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+  border: .5px solid var(--hairline-strong); border-radius: 12px; padding: 5px;
+  box-shadow: var(--shadow-pop); display: flex; flex-direction: column;
   max-height: 70vh; overflow-y: auto;
 }
 .ctx-menu button {
-  background: none; border: none; text-align: left; padding: 7px 11px;
-  border-radius: 7px; font-size: 13px; display: flex; align-items: center;
+  background: none; border: none; text-align: left; padding: 8px 11px;
+  border-radius: 8px; font-size: 13px; color: #fff;
+  display: flex; align-items: center;
 }
 .ctx-menu button:hover:not(:disabled) { background: var(--accent); color: #fff; }
 .ctx-menu button:disabled { opacity: .45; }
 .ctx-sep { height: .5px; background: var(--hairline); margin: 5px 8px; }
-.ctx-head { color: var(--text-3); font-size: 11px; padding: 3px 11px 2px; }
+.ctx-head { color: var(--text-3); font-size: 11px; font-weight: 600; letter-spacing: .4px; padding: 4px 11px 2px; }
 .ctx-list-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .remark-original { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

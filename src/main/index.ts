@@ -391,16 +391,36 @@ async function runSelfTest(): Promise<void> {
       window.__tyt.activeListId() ===
         window.__tyt.playlists().find((l) => l.name === 'CI列表').id &&
       !document.querySelector('.panel-item')`, 10000, 'lists-create');
-    await js(`(() => { const sel = document.querySelector('.list-select');
-      const first = window.__tyt.playlists()[0];
-      const desc = Object.getOwnPropertyDescriptor(
-        window.HTMLSelectElement.prototype, 'value');
-      if (desc && desc.set) desc.set.call(sel, first.id);
-      else sel.value = first.id;
-      sel.dispatchEvent(new Event('change', { bubbles: true })); })()`);
-    await waitFor(`!!document.querySelector('.panel-item') &&
+    // List dropdown behaviour (user 2026-12-30 19:12): click
+    // the switcher to open the popover, moving the mouse down
+    // into it must NOT close it, choosing a list closes the
+    // whole menu and switches, reopening then clicking
+    // elsewhere closes it without switching.
+    await js(`document.querySelector('.list-select .pop-select-btn')?.click()`);
+    await waitFor(`!!document.querySelector('.pop-menu') &&
+      document.querySelectorAll('.pop-menu .pop-item').length ===
+        window.__tyt.playlists().length`, 10000, 'lists-dropdown-open');
+    await js(`(() => { const item = document.querySelector('.pop-menu .pop-item');
+      const r = item.getBoundingClientRect();
+      for (const type of ['mouseover', 'mousemove']) item.dispatchEvent(
+        new MouseEvent(type, { bubbles: true,
+          clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 })); })()`);
+    await new Promise((r) => setTimeout(r, 600));
+    if (!(await js(`!!document.querySelector('.pop-menu')`)))
+      throw new Error('list dropdown closed on mouse move into it');
+    steps.push('lists-dropdown-hover:ok');
+    await js(`document.querySelector('.pop-menu .pop-item')?.click()`);
+    await waitFor(`!document.querySelector('.pop-menu') &&
+      !!document.querySelector('.panel-item') &&
       window.__tyt.activeListId() === window.__tyt.playlists()[0].id`,
       10000, 'lists-switch');
+    await js(`document.querySelector('.list-select .pop-select-btn')?.click()`);
+    await waitFor(`!!document.querySelector('.pop-menu')`, 10000, 'lists-dropdown-reopen');
+    await js(`document.querySelector('.panel-tabs')
+      .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))`);
+    await waitFor(`!document.querySelector('.pop-menu') &&
+      window.__tyt.activeListId() === window.__tyt.playlists()[0].id`,
+      10000, 'lists-dropdown-outside');
     await js(`(() => { const item = document.querySelector('.panel-item');
       const r = item.getBoundingClientRect();
       item.dispatchEvent(new MouseEvent('contextmenu',
