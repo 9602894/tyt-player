@@ -494,7 +494,8 @@ async function runSelfTest(): Promise<void> {
         { bubbles: true, clientX: r.right - 10, clientY: r.top + 10 })); })()`);
     await waitFor(`!!document.querySelector('.ctx-menu')`, 10000, 'remark-menu');
     await js(`[...document.querySelectorAll('.ctx-menu button')]
-      .find((b) => b.textContent.includes('备注'))?.click()`);
+      .find((b) => ['备注…', '修改备注…'].includes(
+        b.querySelector('.ctx-label')?.textContent))?.click()`);
     await waitFor(`!!document.querySelector('.modal input')`, 10000, 'remark-editor');
     await js(`(() => { const input = document.querySelector('.modal input');
       const desc = Object.getOwnPropertyDescriptor(
@@ -525,11 +526,15 @@ async function runSelfTest(): Promise<void> {
       const r = item.getBoundingClientRect();
       item.dispatchEvent(new MouseEvent('contextmenu',
         { bubbles: true, clientX: r.right - 10, clientY: r.top + 10 })); })()`);
+    // Menu rows carry an icon column (.ctx-icon) + label span
+    // since the Apple-style menu polish, so the button's
+    // textContent is "↗ 显示所在目录", never the bare label:
+    // match the .ctx-label text exactly instead.
     await waitFor(`(() => { const b = [...document.querySelectorAll('.ctx-menu button')]
-      .find((x) => x.textContent === '显示所在目录');
+      .find((x) => x.querySelector('.ctx-label')?.textContent === '显示所在目录');
       return !!b && !b.disabled; })()`, 10000, 'show-folder-menu');
     await js(`[...document.querySelectorAll('.ctx-menu button')]
-      .find((b) => b.textContent === '显示所在目录')?.click()`);
+      .find((b) => b.querySelector('.ctx-label')?.textContent === '显示所在目录')?.click()`);
     {
       const t0 = Date.now();
       while (ciShowFolderCalls.length === 0) {

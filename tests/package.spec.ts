@@ -498,6 +498,12 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(main).toContain('shell.openPath(plan.target)');
     expect(main).toContain("'show-folder:ok'");
     expect(main).toContain("'show-folder-menu'");
+    // Menu rows have an icon column: selftest must match the
+    // .ctx-label span, not the button's whole textContent
+    // (exact match timed out in CI run 52750515156).
+    expect(main).toContain(".ctx-label')?.textContent === '显示所在目录'");
+    expect(main).not.toContain("(x) => x.textContent === '显示所在目录'");
+    expect(main).not.toContain("(b) => b.textContent === '显示所在目录'");
   });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');
