@@ -171,11 +171,24 @@ export default function App() {
   }, [reportRect]);
 
   // ---- init: store, state events, open-paths, fullscreen sync ----
+  // Open-paths (argv double-click) can arrive before getStore
+  // resolves; applying the store afterwards used to wipe the
+  // just-added playlist entry (CI remark test: no .panel-item,
+  // and real users could lose the argv file from the list).
+  // Queue open-paths until the store is in, then flush merged.
+  const storeLoaded = useRef(false);
+  const pendingOpen = useRef<string[][]>([]);
   useEffect(() => {
     void (async () => {
       const store = await window.tyt.getStore() as { history: HistoryItem[]; playlist: string[]; prefs: Prefs; remarks?: Remarks };
       setHistory(store.history || []); setPlaylist(store.playlist || []); setRemarks(store.remarks || {});
       if (store.prefs) { setPrefs(store.prefs); prevVolume.current = store.prefs.volume || 0.8; }
+      stateRef.current = { ...stateRef.current, history: store.history || [],
+        playlist: store.playlist || [], remarks: store.remarks || {},
+        prefs: store.prefs || stateRef.current.prefs };
+      storeLoaded.current = true;
+      const queued = pendingOpen.current.splice(0).flat();
+      if (queued.length) addAndPlay(queued);
     })();
     const offState = window.tyt.onState((s) => {
       const next = s as PState;
@@ -183,7 +196,10 @@ export default function App() {
       basePos.current = { pos: next.position, at: Date.now() };
       setDisplayPos(next.position);
     });
-    const offOpen = window.tyt.onOpenPaths((paths) => addAndPlay(paths as string[]));
+    const offOpen = window.tyt.onOpenPaths((paths) => {
+      if (!storeLoaded.current) { pendingOpen.current.push(paths as string[]); return; }
+      addAndPlay(paths as string[]);
+    });
     const offFs = window.tyt.onFullscreen((on) => { setFullscreen(!!on); window.setTimeout(reportRect, 80); });
     return () => { offState(); offOpen(); offFs(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -234,6 +234,15 @@ async function runSelfTest(): Promise<void> {
   const shot = process.env.TYT_CI_SHOT || join(logsDir(), 'ci-smoke.png');
   const result: Record<string, unknown> = { ok: false, steps: [] as string[] };
   const steps = result.steps as string[];
+  // Renderer console capture: a bare "Script failed to execute"
+  // from executeJavaScript says nothing (CI 2026-12-30 remark
+  // step); keep the last console lines + a DOM snapshot on
+  // failure so the next failure is locatable from the result.
+  const consoleLines: string[] = [];
+  win.webContents.on('console-message', (_e, level, message) => {
+    consoleLines.push(`[${level}] ${String(message).slice(0, 300)}`);
+    if (consoleLines.length > 30) consoleLines.shift();
+  });
   const js = async (code: string) => win!.webContents.executeJavaScript(code);
   const waitFor = async (code: string, ms: number, label: string) => {
     const t0 = Date.now();
@@ -299,8 +308,14 @@ async function runSelfTest(): Promise<void> {
     // item (must not start playback / not be covered), choose
     // 备注…, type a name, save; playlist + now-playing title
     // show the remark, modal closes and picture restores.
+    // Playlist panel may be closed by stored prefs: open it,
+    // then wait for the item instead of throwing on first look.
+    await waitFor(`(() => { if (document.querySelector('.panel-item')) return true;
+      const t = [...document.querySelectorAll('button')]
+        .find((b) => b.textContent.includes('列表'));
+      if (t && !document.querySelector('.panel')) t.click();
+      return false; })()`, 10000, 'remark-item');
     await js(`(() => { const item = document.querySelector('.panel-item');
-      if (!item) throw new Error('no playlist item for remark test');
       const r = item.getBoundingClientRect();
       item.dispatchEvent(new MouseEvent('contextmenu',
         { bubbles: true, clientX: r.right - 10, clientY: r.top + 10 })); })()`);
@@ -309,9 +324,10 @@ async function runSelfTest(): Promise<void> {
       .find((b) => b.textContent.includes('备注'))?.click()`);
     await waitFor(`!!document.querySelector('.modal input')`, 10000, 'remark-editor');
     await js(`(() => { const input = document.querySelector('.modal input');
-      const setter = Object.getOwnPropertyDescriptor(
-        window.HTMLInputElement.prototype, 'value').set;
-      setter.call(input, 'CI备注名');
+      const desc = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype, 'value');
+      if (desc && desc.set) desc.set.call(input, 'CI备注名');
+      else input.value = 'CI备注名';
       input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await js(`[...document.querySelectorAll('.modal button')]
       .find((b) => b.textContent === '保存')?.click()`);
@@ -341,6 +357,19 @@ async function runSelfTest(): Promise<void> {
     result.ok = true;
   } catch (e) {
     result.error = e instanceof Error ? e.message : String(e);
+    result.console = consoleLines;
+    try {
+      result.dom = await js(`(() => ({
+        panelItems: document.querySelectorAll('.panel-item').length,
+        panel: !!document.querySelector('.panel'),
+        ctxMenu: !!document.querySelector('.ctx-menu'),
+        modal: !!document.querySelector('.modal'),
+        modalInput: !!document.querySelector('.modal input'),
+        buttons: [...document.querySelectorAll('button')].map((b) => b.textContent).slice(0, 30),
+        state: window.__tyt ? window.__tyt.state() : null,
+        body: document.body.innerText.slice(0, 500),
+      }))()`);
+    } catch { /* renderer gone; console lines still recorded */ }
   }
   try { writeFileSync(out, JSON.stringify(result, null, 2)); } catch { /* ignore */ }
   controller.dispose();

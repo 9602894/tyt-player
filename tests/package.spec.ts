@@ -270,6 +270,14 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(main).toContain("'remark-menu'");
     expect(main).toContain("'remark-save'");
     expect(main).toContain("'remark-restore:ok'");
+    // Init race (CI 2026-12-30): argv open-paths queued until
+    // the store loads, so getStore cannot wipe the playlist
+    // entry the remark test right-clicks.
+    expect(app).toContain('pendingOpen.current.push(paths as string[])');
+    expect(app).toContain('storeLoaded.current = true');
+    // Self-test failure carries renderer console + DOM snapshot.
+    expect(main).toContain('result.console = consoleLines');
+    expect(main).toContain('result.dom = await js');
   });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');
