@@ -612,50 +612,96 @@ struct OpenInterruptCtx{
   std::atomic<long long> deadlineUs{0};
   std::atomic<bool> timedOut{false};
 };
-// Custom AVIO for local files: 1MB buffer + FILE_FLAG_SEQUENTIAL_SCAN.
-// libav's file protocol uses a 32KB AVIO buffer, so parsing a
-// moov-at-tail 3.4GB mp4 cold (probe head, seek tail, walk sample
-// tables, seek back) is hundreds of small ReadFile calls, each one
-// a cold-disk/AV-scan round trip -- user log 2026-12-30 13:28:
-// openMs=8478 cold vs 276 warm. A 1MB buffer cuts read syscalls
-// ~32x and SEQUENTIAL_SCAN lets the cache manager read ahead in
-// large chunks. Share mode allows reading a file still being
-// downloaded. Lifecycle: AVFMT_FLAG_CUSTOM_IO means libav never
-// closes pb; closeIc() in the run loop frees pb+handle on EVERY
-// exit path (open failure included -- ic is freed by libav there
-// and set null, pb stays ours). Network/relay paths untouched.
+// Custom AVIO for local files: memory-mapped, demand-paged.
+// History: libav file protocol (32KB buffer) cold-opened a 3.4GB
+// moov-at-tail mp4 in 8.5s; a 1MB AVIO buffer +
+// FILE_FLAG_SEQUENTIAL_SCAN made it WORSE (user log 2026-12-30
+// 13:42: openMs=20291 vs 18882 before) -- the mov demuxer jumps
+// between boxes, every seek discards the buffer and refills a
+// full 1MB, severe read amplification on a cold disk + AV scan.
+// Mapping the whole file instead: read=memcpy, seek=pointer
+// move, the OS pages in only the pages actually touched (file
+// head probe + moov tables + first packets), no amplification.
+// Mapping failure (huge file, network drive, locked) falls back
+// to plain file IO with a modest 64KB buffer and
+// FILE_FLAG_RANDOM_ACCESS (demuxer access is seek-heavy, never
+// sequential-scan). Share mode allows reading a file still being
+// downloaded; mapped length is the size at open, reads past it
+// return EOF. If the file is truncated under us, touching a
+// page past the new EOF raises EXCEPTION_IN_PAGE_ERROR -- the
+// memcpy is SEH-guarded and reports EOF instead of crashing.
+// IO counters (bytesRead/seekCount) are logged at open_input /
+// find_stream_info done: if bytesRead is only tens of MB yet
+// openMs is still ~20s, the time is AV full-file scan or the
+// disk itself, not our read pattern -- one log settles it.
+// Lifecycle: AVFMT_FLAG_CUSTOM_IO means libav never closes pb;
+// closeIc() frees pb + unmaps + closes handles on EVERY exit
+// path (open failure included). Network/relay paths untouched.
 struct LocalAvioState{
   HANDLE h=nullptr;
+  HANDLE mapping=nullptr;
+  const uint8_t* view=nullptr;
+  int64_t size=0;   // snapshot at open
+  int64_t pos=0;
+  int64_t bytesRead=0;
+  long long seekCount=0;
+  bool mmap=false;
   OpenInterruptCtx* ictx=nullptr;
 };
+static bool localAvioInterrupted(LocalAvioState* st){
+  if(!st->ictx)return false;
+  if(st->ictx->gen!=g_gen.load()||g_quit.load())return true;
+  long long dl=st->ictx->deadlineUs.load();
+  if(dl>0&&av_gettime()>dl){st->ictx->timedOut=true;return true;}
+  return false;
+}
 static int localAvioRead(void* opaque,uint8_t* buf,int bufSize){
   auto* st=(LocalAvioState*)opaque;
-  if(st->ictx){
-    if(st->ictx->gen!=g_gen.load()||g_quit.load())return AVERROR_EXIT;
-    long long dl=st->ictx->deadlineUs.load();
-    if(dl>0&&av_gettime()>dl){st->ictx->timedOut=true;return AVERROR_EXIT;}
+  if(localAvioInterrupted(st))return AVERROR_EXIT;
+  if(st->view){
+    if(st->pos>=st->size)return AVERROR_EOF;
+    int64_t avail=st->size-st->pos;
+    int n=(int)std::min<int64_t>(bufSize,avail);
+    __try{ memcpy(buf,st->view+st->pos,(size_t)n); }
+    __except(EXCEPTION_EXECUTE_HANDLER){ return AVERROR_EOF; }
+    st->pos+=n; st->bytesRead+=n;
+    return n;
   }
   DWORD got=0;
   if(!ReadFile(st->h,buf,(DWORD)bufSize,&got,nullptr)){
     return GetLastError()==ERROR_HANDLE_EOF?AVERROR_EOF:AVERROR(EIO);
   }
+  st->bytesRead+=got;
   return got==0?AVERROR_EOF:(int)got;
 }
 static int64_t localAvioSeek(void* opaque,int64_t offset,int whence){
   auto* st=(LocalAvioState*)opaque;
-  if(whence==AVSEEK_SIZE){
-    LARGE_INTEGER sz;
-    return GetFileSizeEx(st->h,&sz)?(int64_t)sz.QuadPart:-1;
-  }
-  DWORD method=FILE_BEGIN;
+  if(whence==AVSEEK_SIZE)return st->size>0?st->size:-1;
+  if(localAvioInterrupted(st))return -1;
   int w=whence&~AVSEEK_FORCE;
-  if(w==SEEK_CUR)method=FILE_CURRENT;
-  else if(w==SEEK_END)method=FILE_END;
-  else if(w!=SEEK_SET)return -1;
+  int64_t base=0;
+  if(w==SEEK_SET)base=0;
+  else if(w==SEEK_CUR)base=st->view?st->pos:-1;
+  else if(w==SEEK_END)base=st->size;
+  else return -1;
+  if(st->view){
+    int64_t np=base+offset;
+    if(np<0)return -1;
+    st->pos=np; st->seekCount++;
+    return np;
+  }
+  DWORD method=w==SEEK_CUR?FILE_CURRENT:(w==SEEK_END?FILE_END:FILE_BEGIN);
   LARGE_INTEGER dist; dist.QuadPart=offset;
   LARGE_INTEGER pos;
   if(!SetFilePointerEx(st->h,dist,&pos,method))return -1;
+  st->seekCount++;
   return (int64_t)pos.QuadPart;
+}
+static void closeLocalAvio(LocalAvioState& st){
+  if(st.view){UnmapViewOfFile(st.view);st.view=nullptr;}
+  if(st.mapping){CloseHandle(st.mapping);st.mapping=nullptr;}
+  if(st.h){CloseHandle(st.h);st.h=nullptr;}
+  st.mmap=false;
 }
 static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOContext** outPb){
   *outPb=nullptr;
@@ -665,15 +711,26 @@ static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOCon
   if(!MultiByteToWideChar(CP_UTF8,0,pathUtf8.c_str(),-1,wpath.data(),wlen))return false;
   HANDLE h=CreateFileW(wpath.c_str(),GENERIC_READ,
     FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
-    FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+    FILE_ATTRIBUTE_NORMAL|FILE_FLAG_RANDOM_ACCESS,nullptr);
   if(h==INVALID_HANDLE_VALUE)return false;
-  const int kAvioBuf=1024*1024;
+  st.h=h;
+  LARGE_INTEGER sz;
+  st.size=GetFileSizeEx(h,&sz)?(int64_t)sz.QuadPart:0;
+  if(st.size>0){
+    st.mapping=CreateFileMappingW(h,nullptr,PAGE_READONLY,0,0,nullptr);
+    if(st.mapping){
+      void* v=MapViewOfFile(st.mapping,FILE_MAP_READ,0,0,0);
+      if(v){st.view=(const uint8_t*)v;st.mmap=true;}
+      else{CloseHandle(st.mapping);st.mapping=nullptr;}
+    }
+  }
+  const int kAvioBuf=64*1024;
   unsigned char* buf=(unsigned char*)av_malloc(kAvioBuf);
-  if(!buf){CloseHandle(h);return false;}
+  if(!buf){closeLocalAvio(st);return false;}
   AVIOContext* pb=avio_alloc_context(buf,kAvioBuf,0,&st,localAvioRead,nullptr,localAvioSeek);
-  if(!pb){av_free(buf);CloseHandle(h);return false;}
+  if(!pb){av_free(buf);closeLocalAvio(st);return false;}
   pb->seekable=AVIO_SEEKABLE_NORMAL;
-  st.h=h; *outPb=pb; return true;
+  *outPb=pb; return true;
 }
 static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
   nlog("ijkPlayerRun begin");
@@ -692,7 +749,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       if(dl>0&&av_gettime()>dl){c->timedOut=true;return 1;}
       return 0;};
     ic->interrupt_callback.opaque=&ictx;
-    // Local plain path: big-buffer custom AVIO (see LocalAvioState).
+    // Local plain path: memory-mapped custom AVIO (see LocalAvioState).
     // file:// and network keep libav's own protocol. If CreateFile
     // fails, fall back to the file protocol so the real error
     // surfaces through the normal open path.
@@ -706,7 +763,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     auto closeIc=[&]{
       if(ic)avformat_close_input(&ic);
       if(lavioPb)avio_context_free(&lavioPb);
-      if(lavio.h){CloseHandle(lavio.h);lavio.h=nullptr;}
+      closeLocalAvio(lavio);
     };
     AVDictionary* opt=nullptr;
     // Browser-shaped request: the TS source throttled a plain Lavf
@@ -731,8 +788,13 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     bool isRelay=isRelayUrl;
     if(isLocal){
       // Local file: direct libav open, no relay, no proxy, no
-      // reconnect churn. Probe enough for mkv/mp4 track tables;
-      // bigProbe escalates once if stream info is incomplete.
+      // reconnect churn. Probe audit (2026-12-30 cold-open):
+      // probesize 1MB bounds format probing to the file head,
+      // analyzeduration 1s bounds find_stream_info to ~1s of
+      // stream -- open never scans the whole file; the moov/
+      // track tables are the only tail reads. bigProbe (5MB/5s)
+      // escalates once only if stream info came back incomplete.
+      // bytesRead in the open logs proves the actual volume.
       av_dict_set(&opt,"analyzeduration",bigProbe?"5000000":"1000000",0);
       av_dict_set(&opt,"probesize",bigProbe?"5242880":"1048576",0);
     }else{
@@ -769,7 +831,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
         ext=url.substr(dot+1);
       for(char&ch:ext)if(!isalnum((unsigned char)ch)&&ch!='+'&&ch!='-')ch='_';
       char b[224];snprintf(b,sizeof b,"step open ext=%s pathBytes=%zu local=%d relay=%d attempt=%d avio=%s",
-        ext.c_str(),url.size(),isLocal?1:0,isRelay?1:0,retries,lavioPb?"big1m":"default");out(b); }
+        ext.c_str(),url.size(),isLocal?1:0,isRelay?1:0,retries,lavioPb?(lavio.mmap?"mmap":"file"):"default");out(b); }
     auto openT0=av_gettime();
     // Open+find deadline: generous for a slow disk / moov-at-tail
     // big file, finite so the UI always gets an answer. Local and
@@ -784,8 +846,20 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     const AVInputFormat* fmt=isRelay?av_find_input_format("mpegts"):nullptr;
     int openErr=avformat_open_input(&ic,url.c_str(),fmt,&opt);
     av_dict_free(&opt);
-    {char b[192];snprintf(b,sizeof b,"step open_input done openMs=%lld err=%d timeout=%d",
-      (long long)((av_gettime()-openT0)/1000),openErr,ictx.timedOut.load()?1:0);out(b);}
+    {char b[256];snprintf(b,sizeof b,"step open_input done openMs=%lld err=%d timeout=%d avio=%s bytesRead=%lld seekCount=%lld fileSize=%lld",
+      (long long)((av_gettime()-openT0)/1000),openErr,ictx.timedOut.load()?1:0,
+      lavioPb?(lavio.mmap?"mmap":"file"):"default",
+      (long long)lavio.bytesRead,lavio.seekCount,(long long)lavio.size);out(b);}
+    if(openErr>=0&&ictx.timedOut.load()&&gen==g_gen.load()&&!g_quit.load()){
+      // Hard deadline: open_input returned success only after the
+      // budget expired (a single blocked read finished late, or
+      // the demuxer never polled the interrupt callback again).
+      // timeout=1 must not continue as if normal (user log
+      // 2026-12-30 13:42: openMs=20291 timeout=1, then played
+      // 1.6s later). Fail fatally; a retry hits warm cache.
+      char b[256];snprintf(b,sizeof b,"error open timeout after %lldms (open succeeded past deadline, bytesRead=%lld seekCount=%lld)",
+        (long long)((av_gettime()-openT0)/1000),(long long)lavio.bytesRead,lavio.seekCount);out(b);
+      fatalTimeout=true; closeIc(); break; }
     if(openErr<0){char eb[128];av_strerror(openErr,eb,sizeof eb);
       if(ictx.timedOut.load()&&gen==g_gen.load()&&!g_quit.load()){
         // Timeout is fatal, not retryable: retrying would triple
@@ -843,8 +917,16 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       out("step find_stream_info"); didFindInfo=true;
       auto findT0=av_gettime();
       int findErr=avformat_find_stream_info(ic,nullptr);
-      {char b[192];snprintf(b,sizeof b,"step find_stream_info done findMs=%lld err=%d timeout=%d",
-        (long long)((av_gettime()-findT0)/1000),findErr,ictx.timedOut.load()?1:0);out(b);}
+      {char b[256];snprintf(b,sizeof b,"step find_stream_info done findMs=%lld err=%d timeout=%d avio=%s bytesRead=%lld seekCount=%lld",
+        (long long)((av_gettime()-findT0)/1000),findErr,ictx.timedOut.load()?1:0,
+        lavioPb?(lavio.mmap?"mmap":"file"):"default",
+        (long long)lavio.bytesRead,lavio.seekCount);out(b);}
+      if(findErr>=0&&ictx.timedOut.load()&&gen==g_gen.load()&&!g_quit.load()){
+        // Same hard deadline as open_input: success past the
+        // budget is a timeout, not a normal start.
+        char b[256];snprintf(b,sizeof b,"error open timeout after %lldms (find_stream_info succeeded past deadline, bytesRead=%lld seekCount=%lld)",
+          (long long)((av_gettime()-openT0)/1000),(long long)lavio.bytesRead,lavio.seekCount);out(b);
+        fatalTimeout=true; closeIc(); break; }
       if(findErr<0){
         bool to=ictx.timedOut.load();
         closeIc();

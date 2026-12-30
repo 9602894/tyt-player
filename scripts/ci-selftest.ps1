@@ -30,9 +30,10 @@ $dat = Join-Path $env:TEMP 'ci-sample.dat'
 # Bigger moov-at-tail mp4 (no +faststart: ffmpeg writes moov at the
 # end by default) -- the cold-open shape from the user log (3.4GB
 # file, openMs=8478 cold). CI disk is fast/cache-warm, so this
-# cannot prove cold-disk speed; it gates the big-buffer AVIO path
-# (avio=big1m) and an openMs ceiling that catches serial-wait /
-# small-read regressions.
+# cannot prove cold-disk speed; it gates the mmap AVIO path
+# (avio=mmap), open bytesRead as a small fraction of file size,
+# and an openMs ceiling that catches read-amplification /
+# serial-wait regressions.
 $bigmp4 = Join-Path $env:TEMP 'ci-sample-big.mp4'
 # Long Chinese+Japanese filename (user 2026-12-30 打不开 log shape):
 # extension sits past char 80; must still open and play.

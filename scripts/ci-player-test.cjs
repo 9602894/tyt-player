@@ -160,25 +160,39 @@ async function main() {
   perf = await waitPerf((p) => p.frames >= 20, 20000, 'longname advance');
   console.log('[ci-player] longname PASS ' + openLine + ' frames=' + perf.frames);
 
-  // --- big moov-at-tail mp4: big-buffer AVIO open speed gate ---
-  // User cold open: openMs=8478 (3.4GB, moov tail, 32KB AVIO reads
-  // + AV scan per chunk). CI disk is fast/warm so absolute cold
-  // speed is NOT proven here; this asserts the big1m AVIO path is
-  // really used for local files and open stays well under a
-  // ceiling that small-read/serial regressions would blow.
+  // --- big moov-at-tail mp4: mmap AVIO open gate ---
+  // User cold open: 32KB AVIO openMs=8478, then 1MB buffer +
+  // SEQUENTIAL_SCAN made it 20291 (seek discards buffer, refill
+  // amplification). Local files now open memory-mapped: only
+  // touched pages fault in. CI disk is fast/warm so absolute
+  // cold speed is NOT proven here; this asserts avio=mmap is
+  // really used, open IO volume (bytesRead) is a small fraction
+  // of the file, open stays under a ceiling, and seek + ended
+  // work through the mapping.
   mark = lines.length;
   const bigT0 = Date.now();
+  const bigSize = require('node:fs').statSync(files.bigmp4).size;
   addon.load(files.bigmp4, 'ijkplayer', 0, '');
   const bigStarted = await waitFor((l) => l.startsWith('started '), 20000, 'bigmp4 started', mark);
   const bigOpen = lines.slice(mark).find((l) => l.startsWith('step open ext='));
-  assert(bigOpen && bigOpen.includes('avio=big1m'), 'bigmp4 must open via big-buffer AVIO: ' + bigOpen);
+  assert(bigOpen && bigOpen.includes('avio=mmap'), 'bigmp4 must open via mmap AVIO: ' + bigOpen);
   const bigOpenDone = lines.slice(mark).find((l) => l.startsWith('step open_input done'));
   const bigOpenMs = Number(/openMs=(\d+)/.exec(bigOpenDone || '')?.[1]);
+  const bigBytes = Number(/bytesRead=(\d+)/.exec(bigOpenDone || '')?.[1]);
+  const bigSeeks = Number(/seekCount=(\d+)/.exec(bigOpenDone || '')?.[1]);
   const bigFirstMs = Number(/firstFrameMs=(\d+)/.exec(bigStarted)?.[1]);
   assert(bigOpenMs >= 0 && bigOpenMs < 3000, `bigmp4 openMs=${bigOpenMs} (${bigOpenDone})`);
   assert(bigFirstMs >= 0 && bigFirstMs < 6000, `bigmp4 firstFrameMs=${bigFirstMs}`);
+  assert(bigBytes > 0 && bigBytes <= Math.max(bigSize * 0.2, 4 * 1024 * 1024),
+    `bigmp4 open bytesRead=${bigBytes} fileSize=${bigSize} (${bigOpenDone})`);
+  assert(bigSeeks > 0, `bigmp4 seekCount=${bigSeeks} (${bigOpenDone})`);
   perf = await waitPerf((p) => p.frames >= 20, 20000, 'bigmp4 advance');
-  console.log(`[ci-player] bigmp4 PASS openMs=${bigOpenMs} firstFrameMs=${bigFirstMs} loadToStartedMs=${Date.now() - bigT0} frames=${perf.frames}`);
+  console.log(`[ci-player] bigmp4 PASS openMs=${bigOpenMs} firstFrameMs=${bigFirstMs} bytesRead=${bigBytes}/${bigSize} seekCount=${bigSeeks} loadToStartedMs=${Date.now() - bigT0} frames=${perf.frames}`);
+  // Seek near the end through the mapping and play to ended.
+  assert(addon.seek(27) === true, 'bigmp4 seek(27) rejected');
+  perf = await waitPerf((p) => p.pos >= 25, 20000, 'bigmp4 seek land');
+  await waitFor((l) => l.startsWith('ended '), 20000, 'bigmp4 ended', mark);
+  console.log(`[ci-player] bigmp4 seek+ended PASS pos=${perf.pos}`);
 
   // --- nonexistent file: fast error-final, never hangs in open ---
   mark = lines.length;
