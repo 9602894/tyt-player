@@ -197,6 +197,15 @@ ipcMain.handle('fs:pruneDead', async (_e, payload: { playlist?: unknown; history
     removedPlaylist: pl.removed.length, removedHistory: hi.removed.length,
     removedPaths: [...new Set([...pl.removed, ...hi.removed.map((h) => h.path)])] };
 });
+// 媒体信息 sheet: file size/mtime for a local path (metadata
+// only, no content read). Network URLs return null.
+ipcMain.handle('fs:stat', async (_e, path: string) => {
+  const p = String(path || '');
+  if (!p || isNetworkUrl(p)) return null;
+  try { const st = await statAsync(p);
+    return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs } : null;
+  } catch { return null; }
+});
 ipcMain.handle('fs:findSubtitle', (_e, mediaPath: string) => {
   if (!mediaPath || /^https?:\/\//i.test(mediaPath)) return '';
   for (const c of subtitleCandidates(mediaPath)) if (existsSync(c)) return c;
@@ -458,6 +467,76 @@ async function runSelfTest(): Promise<void> {
         throw new Error(`shot mostly black ${nonBlack}/${sampled}`);
       steps.push(`shot-png:${size.width}x${size.height}`);
     }
+    // 搜索 (user 2026-12-30 19:14): type the remark name in
+    // the top-bar search; one deduped result must show with
+    // BOTH list badges （默认列表 + CI列表）, the native picture
+    // must hide while results are open (they overlay the
+    // stage), clicking the result plays it and closes search
+    // with the picture restored. Then a no-match query shows
+    // 没有找到 and Esc closes.
+    await js(`(() => { const input = document.querySelector('.search-input');
+      input.focus();
+      const desc = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype, 'value');
+      if (desc && desc.set) desc.set.call(input, 'CI备注');
+      else input.value = 'CI备注';
+      input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await waitFor(`document.querySelectorAll('.search-item').length === 1 &&
+      document.querySelector('.search-item-name')?.textContent === 'CI备注名' &&
+      document.querySelector('.search-results')?.textContent.includes('默认列表') &&
+      document.querySelector('.search-results')?.textContent.includes('CI列表')`,
+      10000, 'search-open');
+    {
+      const t0 = Date.now();
+      while (!controller.modalPictureState().hidForModal) {
+        if (Date.now() - t0 > 5000) throw new Error('search picture not hidden');
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      steps.push('search-hide:ok');
+    }
+    await js(`document.querySelector('.search-item')?.click()`);
+    await waitFor(`!document.querySelector('.search-results') &&
+      window.__tyt.state().started`, 20000, 'search-select');
+    {
+      const t0 = Date.now();
+      while (controller.modalPictureState().open || controller.modalPictureState().hidForModal) {
+        if (Date.now() - t0 > 5000) throw new Error('search picture not restored');
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      steps.push('search-restore:ok');
+    }
+    await js(`(() => { const input = document.querySelector('.search-input');
+      input.focus();
+      const desc = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype, 'value');
+      if (desc && desc.set) desc.set.call(input, '不存在的视频xyz');
+      else input.value = '不存在的视频xyz';
+      input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await waitFor(`!!document.querySelector('.search-empty')`, 10000, 'search-empty');
+    await js(`document.querySelector('.search-input').dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await waitFor(`!document.querySelector('.search-results')`, 10000, 'search-esc');
+    // Controls auto-hide while playing: poke them back first.
+    await js(`document.querySelector('.stage')?.dispatchEvent(
+      new MouseEvent('mousemove', { bubbles: true }))`);
+    await waitFor(`!!document.querySelector('.controls')`, 10000, 'controls-poke');
+    // 播放模式 (self-improvement): cycle the control button
+    // 顺序播放 -> 列表循环 -> 单曲循环 -> 随机播放 -> 顺序播放.
+    for (const want of ['loop-all', 'loop-one', 'shuffle', 'order']) {
+      await js(`[...document.querySelectorAll('button')]
+        .find((b) => (b.title || '').startsWith('播放模式'))?.click()`);
+      await waitFor(`window.__tyt.playMode() === '${want}'`, 10000, `playmode-${want}`);
+    }
+    // 媒体信息 (self-improvement): info sheet shows the CI
+    // sample's real resolution/codec from native seekinfo.
+    await js(`[...document.querySelectorAll('button')]
+      .find((b) => b.textContent.includes('信息'))?.click()`);
+    await waitFor(`!!document.querySelector('.info-sheet') &&
+      document.querySelector('.info-sheet').textContent.includes('640 × 360')`,
+      10000, 'media-info');
+    await js(`[...document.querySelectorAll('.info-sheet button')]
+      .find((b) => b.textContent === '关闭')?.click()`);
+    await waitFor(`!document.querySelector('.info-sheet')`, 10000, 'media-info-close');
     // Screenshot with controls forced visible: pause (controls stay
     // shown while paused) + mousemove poke. capturePage cannot see
     // the native owned-popup picture (that area is black), so the

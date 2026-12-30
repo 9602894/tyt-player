@@ -65,11 +65,18 @@ interface LibavAddon {
   screenshot?(path: string): string;
   stop(): void; dispose(): void;
 }
+// 媒体信息 (self-improvement 19:14): parsed from the native
+// seekinfo line (container format, video/audio codec,
+// resolution, sample rate, channels) for the info sheet.
+export interface MediaInfo {
+  format: string; videoCodec: string; width: number; height: number;
+  audioCodec: string; sampleRate: number; channels: number;
+}
 export interface PlayerState {
   started: boolean; ended: boolean; error: string; url: string; audioOnly: boolean;
   loading: boolean;
   position: number; duration: number; seekable: boolean; live: boolean;
-  buffered: number; paused: boolean;
+  buffered: number; paused: boolean; info: MediaInfo | null;
 }
 
 export class PlayerController {
@@ -88,6 +95,7 @@ export class PlayerController {
   private endedFlag = false;
   private errorMsg = '';
   private audioOnly = false;
+  private mediaInfo: MediaInfo | null = null;
   private openWatchdog: NodeJS.Timeout | null = null;
   // Modal gate: native picture popup sits ABOVE the Electron
   // window and system dialogs, so opening 添加/打开文件 while
@@ -249,7 +257,7 @@ export class PlayerController {
       loading: !!this.url && !this.started && !this.errorMsg && !this.endedFlag,
       position: this.seekState.position, duration: this.seekState.duration,
       seekable: this.seekState.seekable, live: this.seekState.live,
-      buffered: this.buffered, paused: this.paused };
+      buffered: this.buffered, paused: this.paused, info: this.mediaInfo };
   }
   private emit(): void { try { this.win?.webContents.send('player:state', this.state()); } catch { /* ignore */ } }
   // Open watchdog: native open/find_stream_info has its own 60s
@@ -427,9 +435,17 @@ export class PlayerController {
           this.L('网络视频播放结束（ended）'); this.emit();
         }
         const si = line.match(/^seekinfo seekable=(\d) duration=(-?[\d.]+)/);
-        if (si && this.seekState.kind === 'direct') {
-          const dur = Number(si[2]);
-          this.setSeek({ seekable: si[1] === '1' && dur > 0, duration: dur > 0 ? dur : 0, live: false });
+        if (si) {
+          // 媒体信息 fields ride the same seekinfo line:
+          // fmt=... v=<codec> <w>x<h> nbFrames=.. a=<codec> sr=.. ch=..
+          const im = line.match(/ fmt=(\S+).* v=(\S+) (\d+)x(\d+) nbFrames=-?\d+ a=(\S+) sr=(\d+) ch=(\d+)/);
+          if (im) this.mediaInfo = { format: im[1], videoCodec: im[2],
+            width: Number(im[3]), height: Number(im[4]),
+            audioCodec: im[5], sampleRate: Number(im[6]), channels: Number(im[7]) };
+          if (this.seekState.kind === 'direct') {
+            const dur = Number(si[2]);
+            this.setSeek({ seekable: si[1] === '1' && dur > 0, duration: dur > 0 ? dur : 0, live: false });
+          } else this.emit();
         }
         if (line.startsWith('perf ')) {
           // Duration correction: fragmented-no-mfra opens with an
@@ -481,7 +497,7 @@ export class PlayerController {
     }
     this.win = win; this.rect = rect; this.url = target; this.started = false;
     this.nativePos = 0; this.tsTotalBytes = 0; this.paused = false; this.buffered = 0;
-    this.endedFlag = false; this.errorMsg = ''; this.audioOnly = false; this.posDisplayAtFirst = seekSec;
+    this.endedFlag = false; this.errorMsg = ''; this.audioOnly = false; this.mediaInfo = null; this.posDisplayAtFirst = seekSec;
     this.hlsAnchor = null; this.posEpochBase = null; // posDisplayAtFirst=seekSec above (resume epoch guard)
     this.bindWindowMove(win);
     this.seekState = { ...NO_SEEK };
@@ -1198,7 +1214,7 @@ export class PlayerController {
     // native), keep addon/window for reuse. No sound can remain.
     this.stopRelay();
     try { this.addon?.mute(true); this.addon?.stop(); } catch { /* ignore */ }
-    this.url = ''; this.started = false; this.paused = false; this.buffered = 0; this.seekState = { ...NO_SEEK }; this.emit();
+    this.url = ''; this.started = false; this.paused = false; this.buffered = 0; this.mediaInfo = null; this.seekState = { ...NO_SEEK }; this.emit();
     this.L('停播待命（线程已停、已静音清缓冲）');
   }
   setMuted(muted: boolean): void { try { this.addon?.mute(muted); } catch { /* ignore */ } }
@@ -1259,7 +1275,7 @@ export class PlayerController {
     // Close live: synchronously stop native threads + hide window.
     this.stopRelay();
     try { this.addon?.mute(true); this.addon?.stop(); } catch { /* ignore */ }
-    this.url = ''; this.started = false; this.paused = false; this.buffered = 0; this.seekState = { ...NO_SEEK }; this.emit();
+    this.url = ''; this.started = false; this.paused = false; this.buffered = 0; this.mediaInfo = null; this.seekState = { ...NO_SEEK }; this.emit();
     this.L('停止播放（内核线程已同步停止）');
   }
   dispose(): void {

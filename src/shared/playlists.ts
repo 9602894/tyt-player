@@ -84,3 +84,16 @@ export function addToList(lists: NamedPlaylist[], id: string, path: string): Nam
 export function listContains(lists: NamedPlaylist[], id: string, path: string): boolean {
   return !!lists.find((l) => l.id === id)?.items.includes(path);
 }
+
+// Drag reorder inside one list (self-improvement 19:14): move
+// the item at `from` to position `to`; order persists through
+// the normal savePlaylists path. Out-of-range / no-op moves
+// return the list unchanged.
+export function moveItem(items: string[], from: number, to: number): string[] {
+  if (from === to || from < 0 || to < 0 ||
+      from >= items.length || to >= items.length) return items;
+  const next = [...items];
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved);
+  return next;
+}

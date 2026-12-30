@@ -10,6 +10,7 @@ const api = {
   openSubtitle: () => ipcRenderer.invoke('dialog:openSubtitle'),
   expandPaths: (paths: string[]) => ipcRenderer.invoke('fs:expand', paths),
   pruneDead: (payload: { playlist: string[]; history: unknown[] }) => ipcRenderer.invoke('fs:pruneDead', payload),
+  statFile: (path: string) => ipcRenderer.invoke('fs:stat', path),
   findSubtitle: (mediaPath: string) => ipcRenderer.invoke('fs:findSubtitle', mediaPath),
   readSubtitle: (path: string) => ipcRenderer.invoke('fs:readSubtitle', path),
   play: (url: string, rect: unknown, seekSec: number) => ipcRenderer.invoke('player:play', url, rect, seekSec),

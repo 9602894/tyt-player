@@ -332,3 +332,90 @@ input[type="text"]:focus, .modal input:focus {
 .ctx-head { color: var(--text-3); font-size: 11px; font-weight: 600; letter-spacing: .4px; padding: 4px 11px 2px; }
 .ctx-list-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .remark-original { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 搜索 (user 19:14): Apple-style capsule search field in the
+   top bar (magnifier, rounded fill, clear button, accent focus
+   ring); results are a frosted popover dropping below the bar.
+   While playing the native picture hides via the modal gate,
+   so results are never covered by the video. */
+.topbar { position: relative; z-index: 90; gap: 14px; }
+.logo { white-space: nowrap; }
+.search-wrap { position: relative; flex: 1; max-width: 440px; margin: 0 auto; min-width: 150px; }
+.search-box {
+  display: flex; align-items: center; gap: 7px; height: 32px;
+  padding: 0 8px 0 12px; border-radius: 980px;
+  background: rgba(120, 120, 128, .22);
+  border: .5px solid var(--hairline);
+  transition: background .15s ease, box-shadow .15s ease;
+}
+.search-box:hover { background: rgba(120, 120, 128, .30); }
+.search-box.focused {
+  background: rgba(120, 120, 128, .34);
+  box-shadow: 0 0 0 3px rgba(10, 132, 255, .40);
+}
+.search-icon { color: var(--text-2); font-size: 17px; line-height: 1; flex: none; }
+.search-box .search-input {
+  flex: 1; min-width: 0; width: auto; background: none; border: none;
+  padding: 0; font-size: 13px; color: #fff; outline: none; box-shadow: none;
+}
+.search-box .search-input:focus { border: none; box-shadow: none; }
+.search-box .search-input::placeholder { color: var(--text-3); }
+.search-clear {
+  flex: none; width: 20px; height: 20px; padding: 0; border-radius: 50%;
+  background: rgba(120, 120, 128, .45); color: #fff; font-size: 10px; line-height: 1;
+}
+.search-clear:hover:not(:disabled) { background: rgba(120, 120, 128, .65); }
+.search-results {
+  position: absolute; top: calc(100% + 10px); left: 50%; transform: translateX(-50%);
+  width: min(580px, 92vw); max-height: 62vh; overflow-y: auto;
+  background: var(--mat-popover);
+  -webkit-backdrop-filter: blur(30px) saturate(180%);
+  backdrop-filter: blur(30px) saturate(180%);
+  border: .5px solid var(--hairline-strong); border-radius: 14px; padding: 6px;
+  box-shadow: var(--shadow-pop); z-index: 95;
+}
+.search-head {
+  color: var(--text-3); font-size: 11px; font-weight: 600;
+  letter-spacing: .4px; padding: 7px 12px 5px;
+}
+.search-empty { color: var(--text-2); font-size: 13px; text-align: center; padding: 26px 16px; }
+.search-item {
+  display: flex; align-items: center; gap: 12px; padding: 9px 12px;
+  border-radius: 10px; cursor: pointer; color: #fff;
+}
+.search-item.active { background: var(--accent); }
+.search-item.current .search-item-name { font-weight: 700; }
+.search-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.search-item-name {
+  font-size: 13px; font-weight: 500; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.search-item-sub {
+  font-size: 11px; color: var(--text-3); overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.search-item.active .search-item-sub { color: rgba(255, 255, 255, .75); }
+.search-badges { display: flex; gap: 5px; flex: none; max-width: 45%; flex-wrap: wrap; justify-content: flex-end; }
+.search-badge {
+  font-size: 11px; padding: 2px 8px; border-radius: 980px; white-space: nowrap;
+  background: rgba(10, 132, 255, .22); color: var(--accent-hover);
+  overflow: hidden; text-overflow: ellipsis; max-width: 130px;
+}
+.search-badge.dim { background: rgba(120, 120, 128, .30); color: var(--text-2); }
+.search-item.active .search-badge { background: rgba(255, 255, 255, .25); color: #fff; }
+
+/* 媒体信息 sheet + 快捷键一览: macOS-style key/value rows. */
+.info-sheet { width: min(560px, 92vw); }
+.info-rows, .shortcut-rows { display: flex; flex-direction: column; }
+.info-row {
+  display: flex; gap: 18px; padding: 8px 2px; font-size: 13px;
+  border-bottom: .5px solid var(--hairline);
+}
+.info-row:last-child { border-bottom: none; }
+.info-key { flex: none; width: 92px; color: var(--text-3); font-weight: 500; }
+.info-value { flex: 1; min-width: 0; color: var(--text); word-break: break-all; }
+.about-sub { margin-top: 18px; }
+
+/* 拖拽排序 feedback in the playlist panel. */
+.panel-item.dragging { opacity: .45; }
+.panel-item.drag-over { box-shadow: inset 0 2px 0 var(--accent); }

@@ -4,14 +4,15 @@ import { userDataDir } from './util/paths';
 import type { HistoryItem } from '../shared/history';
 import { sanitizeRemarks, type Remarks } from '../shared/remarks';
 import { migratePlaylists, resolveActiveId, sanitizePlaylists, type NamedPlaylist } from '../shared/playlists';
+import { sanitizePlayMode, type PlayMode } from '../shared/playMode';
 
-export interface Prefs { volume: number; muted: boolean; speed: number; aspect: number; subtitleOn: boolean; playlistOpen: boolean }
+export interface Prefs { volume: number; muted: boolean; speed: number; aspect: number; subtitleOn: boolean; playlistOpen: boolean; playMode: PlayMode }
 export interface StoreData { history: HistoryItem[]; playlist: string[]; prefs: Prefs; remarks: Remarks;
   playlists: NamedPlaylist[]; activePlaylistId: string }
 const DEFAULTS: StoreData = {
   history: [], playlist: [], remarks: {},
   playlists: [{ id: 'default', name: '默认列表', items: [] }], activePlaylistId: 'default',
-  prefs: { volume: 0.8, muted: false, speed: 1, aspect: 0, subtitleOn: true, playlistOpen: true },
+  prefs: { volume: 0.8, muted: false, speed: 1, aspect: 0, subtitleOn: true, playlistOpen: true, playMode: 'order' },
 };
 let cache: StoreData | null = null;
 function file(): string { return join(userDataDir(), 'player-data.json'); }
@@ -31,7 +32,8 @@ export function loadStore(): StoreData {
       // lists -- 清空/保活 patches never touch it (patch merge
       // below keeps it), uninstall keeps the whole data dir.
       remarks: sanitizeRemarks(raw.remarks),
-      prefs: { ...DEFAULTS.prefs, ...(raw.prefs || {}) } };
+      prefs: { ...DEFAULTS.prefs, ...(raw.prefs || {}),
+        playMode: sanitizePlayMode(raw.prefs?.playMode) } };
   } catch { cache = structuredClone(DEFAULTS); }
   return cache;
 }

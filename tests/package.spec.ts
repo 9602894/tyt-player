@@ -270,7 +270,7 @@ describe('product identity + single ijkplayer kernel', () => {
     // Renderer modals report open/close; click handlers pre-hide.
     expect(main).toContain("ipcMain.handle('player:modal'");
     expect(preload).toContain("ipcRenderer.invoke('player:modal', open)");
-    expect(app).toContain('void window.tyt.setModal(urlOpen || !!about || !!remarkEdit || !!listEdit)');
+    expect(app).toContain('void window.tyt.setModal(urlOpen || !!about || !!remarkEdit || !!listEdit || searchOpen || !!infoSheet)');
     expect(app).toContain('await window.tyt.setModal(true); setUrlOpen(true);');
     // Started/seek during a modal must not re-show the picture;
     // restore re-syncs rect. Playback is not auto-paused.
@@ -285,9 +285,10 @@ describe('product identity + single ijkplayer kernel', () => {
   it('备注 right-click menu + editor, no length limit (user 16:47)', () => {
     const app = read('src/renderer/App.tsx');
     const store = read('src/main/store.ts');
-    // Right-click on playlist/history/recent opens the menu
-    // (preventDefault, no playback), clamped over the panel.
-    expect((app.match(/onContextMenu=\{\(e\) => openCtxMenu\(e, /g) || []).length).toBe(3);
+    // Right-click on playlist/history/recent/search-result
+    // opens the menu (preventDefault, no playback), clamped
+    // over the panel.
+    expect((app.match(/onContextMenu=\{\(e\) => openCtxMenu\(e, /g) || []).length).toBe(4);
     expect(app).toContain('e.preventDefault(); e.stopPropagation();');
     expect(app).toContain('window.innerWidth - 176');
     expect(app).toContain("'修改备注…' : '备注…'");
@@ -389,6 +390,51 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(main).toContain("'lists-dropdown-open'");
     expect(main).toContain("'lists-dropdown-hover:ok'");
     expect(main).toContain("'lists-dropdown-outside'");
+  });
+  it('搜索 top-bar search over lists+history (user 19:14)', () => {
+    const app = read('src/renderer/App.tsx');
+    const css = read('src/renderer/styles.css');
+    const main = read('src/main/index.ts');
+    // Search box in the top bar, Apple capsule + clear button.
+    expect(app).toContain('className="search-wrap"');
+    expect(app).toContain('搜索视频（备注 / 文件名 / 路径）');
+    expect(app).toContain('search-clear');
+    expect(css).toContain('.search-box');
+    expect(css).toContain('border-radius: 980px');
+    // Debounced input, results panel, 没有找到, list badges.
+    expect(app).toContain('setSearchDebounced(searchQuery)');
+    expect(app).toContain('search-results');
+    expect(app).toContain('没有找到');
+    expect(app).toContain('hit.listNames.map');
+    // Results overlay the stage: modal gate hides the picture
+    // while open (pre-hide on type), click-outside/Esc close,
+    // selecting a hit plays and closes.
+    expect(app).toContain('searchOpen || !!infoSheet');
+    expect(app).toContain("t.closest?.('.ctx-menu, .modal-mask')");
+    expect(app).toContain('playSearchHit(hit)');
+    // CI drives type -> results -> select plays for real.
+    expect(main).toContain("'search-open'");
+    expect(main).toContain("'search-select'");
+    expect(main).toContain("'search-empty'");
+  });
+  it('self-improvement: play modes, drag reorder, media info, shortcuts (19:14)', () => {
+    const app = read('src/renderer/App.tsx');
+    const store = read('src/main/store.ts');
+    const ctl = read('src/main/player/PlayerController.ts');
+    // 播放模式 remembered in prefs, ended/manual-next follow it.
+    expect(app).toContain('PLAY_MODE_LABEL[sanitizePlayMode(prefs.playMode)]');
+    expect(app).toContain('nextOnEnded(mode, idx, playList.length)');
+    expect(store).toContain('sanitizePlayMode(raw.prefs?.playMode)');
+    // 拖拽排序 persists through savePlaylist.
+    expect(app).toContain('savePlaylist(moveItem(playlist, dragIndex, i))');
+    expect(app).toContain('draggable');
+    // 媒体信息: seekinfo parse in controller + fs:stat size.
+    expect(ctl).toContain('this.mediaInfo = { format: im[1]');
+    expect(app).toContain('媒体信息');
+    expect(app).toContain('openInfoSheet(ctxMenu.path)');
+    // 快捷键一览 in about.
+    expect(app).toContain('快捷键一览');
+    expect(app).toContain('Ctrl+S');
   });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');

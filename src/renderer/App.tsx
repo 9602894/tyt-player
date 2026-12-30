@@ -4,20 +4,34 @@
 // bar, playlist panel, bottom controls. Style only -- no Apple
 // trademark/logo/assets are used.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AUDIO_EXTS, MEDIA_EXTS, VIDEO_EXTS, displayName, isAudioPath, isHttpUrl, nextIndex, prevIndex, sortPlaylist } from '../shared/media';
+import { AUDIO_EXTS, MEDIA_EXTS, VIDEO_EXTS, displayName, isAudioPath, isHttpUrl, prevIndex, sortPlaylist } from '../shared/media';
 import { progressRatio, removeHistory, resumePosition, upsertHistory, type HistoryItem } from '../shared/history';
 import { pruneFeedback } from '../shared/prune';
 import { displayLabel, remarkOf, remarkTooltip, setRemark, type Remarks } from '../shared/remarks';
-import { addToList, createList, deleteList, listContains, migratePlaylists, renameList,
+import { addToList, createList, deleteList, listContains, migratePlaylists, moveItem, renameList,
   resolveActiveId, setListItems, type NamedPlaylist } from '../shared/playlists';
+import { searchMedia, type SearchHit } from '../shared/search';
+import { PLAY_MODE_LABEL, cyclePlayMode, manualNext, nextOnEnded,
+  sanitizePlayMode, type PlayMode } from '../shared/playMode';
 import { cueAt, parseSrt, type Cue } from '../shared/srt';
 import { ASPECTS, SPEEDS, clampPos, formatTime, ratioOf } from '../shared/progress';
 
+interface MediaInfo { format: string; videoCodec: string; width: number; height: number;
+  audioCodec: string; sampleRate: number; channels: number }
 interface PState { started: boolean; ended: boolean; error: string; url: string; audioOnly?: boolean; loading?: boolean;
-  position: number; duration: number; seekable: boolean; live: boolean; buffered: number; paused: boolean }
-interface Prefs { volume: number; muted: boolean; speed: number; aspect: number; subtitleOn: boolean; playlistOpen: boolean }
+  position: number; duration: number; seekable: boolean; live: boolean; buffered: number; paused: boolean;
+  info?: MediaInfo | null }
+interface Prefs { volume: number; muted: boolean; speed: number; aspect: number; subtitleOn: boolean;
+  playlistOpen: boolean; playMode: PlayMode }
 const EMPTY_STATE: PState = { started: false, ended: false, error: '', url: '', position: 0,
-  duration: 0, seekable: false, live: false, buffered: 0, paused: false };
+  duration: 0, seekable: false, live: false, buffered: 0, paused: false, info: null };
+function formatBytes(n: number): string {
+  if (!(n > 0)) return '未知';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let v = n, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+}
 
 // Custom popover dropdown (user 2026-12-30 19:12): the native
 // <select> popup rendered white option text on a white list --
@@ -83,7 +97,7 @@ export default function App() {
   const [listEdit, setListEdit] = useState<null | { mode: 'create' | 'rename'; id?: string }>(null);
   const [listNameText, setListNameText] = useState('');
   const [history, setHistory] = useState<HistoryItem[]>([]);
-  const [prefs, setPrefs] = useState<Prefs>({ volume: 0.8, muted: false, speed: 1, aspect: 0, subtitleOn: true, playlistOpen: true });
+  const [prefs, setPrefs] = useState<Prefs>({ volume: 0.8, muted: false, speed: 1, aspect: 0, subtitleOn: true, playlistOpen: true, playMode: 'order' });
   const [current, setCurrent] = useState<string>('');
   const [st, setSt] = useState<PState>(EMPTY_STATE);
   const [displayPos, setDisplayPos] = useState(0);
@@ -112,6 +126,27 @@ export default function App() {
   const [toast, setToast] = useState<null | { text: string; path: string; ok: boolean }>(null);
   const toastTimer = useRef<number | null>(null);
   const [remarkText, setRemarkText] = useState('');
+  // 搜索 (user 19:14): top-bar search over every list + history.
+  // Results drop below the top bar, over the stage, so while
+  // playing they would sit UNDER the native picture popup --
+  // searchOpen therefore joins the modal gate (picture hides,
+  // sound continues, restore on close), same as 打开网址.
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchDebounced, setSearchDebounced] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [searchActive, setSearchActive] = useState(0);
+  const searchRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchOpen = searchFocused && searchQuery.trim() !== '';
+  const searchHits = useMemo(
+    () => searchMedia(searchDebounced, playlists, history, remarks),
+    [searchDebounced, playlists, history, remarks]);
+  // 拖拽排序 state for the active playlist panel.
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  // 媒体信息 sheet (right-click / control button), modal-gated.
+  const [infoSheet, setInfoSheet] = useState<null |
+    { path: string; size: number; mtimeMs: number }>(null);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const hideTimer = useRef<number | null>(null);
@@ -255,6 +290,7 @@ export default function App() {
   }, []);
 
   const setFullscreenUi = useCallback((on: boolean) => {
+    if (on) { setSearchQuery(''); setSearchDebounced(''); setSearchFocused(false); }
     setFullscreen(on); setRestoreVisible(false);
     void window.tyt.setFullscreen(on);
     window.setTimeout(reportRect, 80);
@@ -277,12 +313,16 @@ export default function App() {
       setHistory(store.history || []); setPlaylists(migrated.playlists);
       setActiveListId(activeId); playingListId.current = activeId;
       setRemarks(store.remarks || {});
-      if (store.prefs) { setPrefs(store.prefs); prevVolume.current = store.prefs.volume || 0.8; }
+      if (store.prefs) { setPrefs({ ...store.prefs,
+          playMode: sanitizePlayMode(store.prefs.playMode) });
+        prevVolume.current = store.prefs.volume || 0.8; }
       stateRef.current = { ...stateRef.current, history: store.history || [],
         playlists: migrated.playlists, activeListId: activeId,
         playlist: migrated.playlists.find((l) => l.id === activeId)?.items || [],
         remarks: store.remarks || {},
-        prefs: store.prefs || stateRef.current.prefs };
+        prefs: store.prefs ? { ...store.prefs,
+          playMode: sanitizePlayMode(store.prefs.playMode) }
+          : stateRef.current.prefs };
       storeLoaded.current = true;
       const queued = pendingOpen.current.splice(0).flat();
       if (queued.length) addAndPlay(queued);
@@ -302,12 +342,18 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ended -> auto next
+  // ended -> auto next by 播放模式 (顺序/列表循环/单曲循环/随机;
+  // shuffle never repeats the just-finished item).
   useEffect(() => {
     if (!st.ended || !current) return;
     recordHistory(current, st.duration, st.duration);
-    const playList = playlists.find((l) => l.id === playingListId.current)?.items || playlist;
-    const n = nextIndex(playList.indexOf(current), playList.length);
+    const mode = sanitizePlayMode(stateRef.current.prefs.playMode);
+    if (mode === 'loop-one') { void play(current, { resume: false }); return; }
+    const playList = playlists.find((l) => l.id === playingListId.current)?.items || [];
+    const idx = playList.indexOf(current);
+    // Played from search/history and in no list: nothing to
+    // advance to -- stop instead of jumping into a stale list.
+    const n = idx < 0 ? -1 : nextOnEnded(mode, idx, playList.length);
     if (n >= 0) void play(playList[n], { resume: false });
     else { setCurrent(''); void window.tyt.stop(); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -363,6 +409,7 @@ export default function App() {
       remarks: () => stateRef.current.remarks,
       playlists: () => stateRef.current.playlists,
       activeListId: () => stateRef.current.activeListId,
+      playMode: () => sanitizePlayMode(stateRef.current.prefs.playMode),
     };
   }, [displayPos, playIndex, savePrefs, seekTo]);
 
@@ -453,7 +500,7 @@ export default function App() {
   // state, so the effect below always restores. Click handlers
   // additionally pre-hide before showing the modal so there is
   // not even a one-frame covered flash.
-  useEffect(() => { void window.tyt.setModal(urlOpen || !!about || !!remarkEdit || !!listEdit); }, [urlOpen, about, remarkEdit, listEdit]);
+  useEffect(() => { void window.tyt.setModal(urlOpen || !!about || !!remarkEdit || !!listEdit || searchOpen || !!infoSheet); }, [urlOpen, about, remarkEdit, listEdit, searchOpen, infoSheet]);
   const openUrlModal = async () => { await window.tyt.setModal(true); setUrlOpen(true); };
   const openAbout = async () => {
     const a = await window.tyt.about() as Record<string, string>;
@@ -461,6 +508,49 @@ export default function App() {
     setProxyInfo(p.mode === 'system' ? `自动跟随系统代理 ${p.url || `(PAC ${p.pacUrl})`}` : '直连（系统代理未开）');
     await window.tyt.setModal(true);
     setAbout(a);
+  };
+
+  // 搜索 input: typing searches (150ms debounce); pre-hide the
+  // picture before the results panel renders so it is never
+  // covered for a frame. Esc/clear/click-outside/select close.
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setSearchDebounced(searchQuery); setSearchActive(0);
+    }, 150);
+    return () => window.clearTimeout(t);
+  }, [searchQuery]);
+  useEffect(() => {
+    if (!searchOpen) return;
+    const down = (e: PointerEvent) => {
+      const t = e.target as HTMLElement;
+      if (searchRef.current?.contains(t)) return;
+      // Right-click menu / modal over the results: interacting
+      // with them must not collapse the search underneath.
+      if (t.closest?.('.ctx-menu, .modal-mask')) return;
+      setSearchFocused(false);
+    };
+    window.addEventListener('pointerdown', down, true);
+    return () => window.removeEventListener('pointerdown', down, true);
+  }, [searchOpen]);
+  const closeSearch = useCallback((clear: boolean) => {
+    if (clear) { setSearchQuery(''); setSearchDebounced(''); }
+    setSearchFocused(false);
+    searchInputRef.current?.blur();
+  }, []);
+  const playSearchHit = useCallback((hit: SearchHit) => {
+    // Auto-next follows the first list containing the video;
+    // searching itself never switches or mutates any list.
+    const owner = stateRef.current.playlists.find((l) => l.items.includes(hit.path));
+    if (owner) playingListId.current = owner.id;
+    closeSearch(true);
+    void play(hit.path);
+  }, [closeSearch, play]);
+  const openInfoSheet = async (path: string) => {
+    setCtxMenu(null);
+    const stat = await window.tyt.statFile(path) as
+      { size: number; mtimeMs: number } | null;
+    await window.tyt.setModal(true); // pre-hide picture
+    setInfoSheet({ path, size: stat?.size || 0, mtimeMs: stat?.mtimeMs || 0 });
   };
 
   // 备注 right-click menu: clamped to the right edge so it
@@ -534,11 +624,70 @@ export default function App() {
 
   return (
     <div className={`app${fullscreen ? ' fs' : ''}`}
-      onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+      onDragOver={(e) => { e.preventDefault();
+        if (e.dataTransfer.types.includes('Files')) setDragOver(true); }}
       onDragLeave={() => setDragOver(false)} onDrop={onDrop}>
       {!fullscreen && (
         <header className="topbar">
           <div className="logo"><span className="logo-mark">▶</span> tyt万能播放器</div>
+          <div className="search-wrap" ref={searchRef}>
+            <div className={`search-box${searchFocused ? ' focused' : ''}`}>
+              <span className="search-icon">⌕</span>
+              <input ref={searchInputRef} className="search-input" type="text"
+                placeholder="搜索视频（备注 / 文件名 / 路径）"
+                value={searchQuery}
+                onFocus={() => { setSearchFocused(true);
+                  if (searchQuery.trim()) void window.tyt.setModal(true); }}
+                onChange={(e) => { const v = e.target.value;
+                  if (v.trim() && !searchOpen) void window.tyt.setModal(true);
+                  setSearchQuery(v); }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') closeSearch(true);
+                  else if (e.key === 'Enter') {
+                    const hit = searchHits[searchActive] || searchHits[0];
+                    if (hit) playSearchHit(hit);
+                  } else if (e.key === 'ArrowDown') { e.preventDefault();
+                    setSearchActive((a) => Math.min(a + 1, searchHits.length - 1)); }
+                  else if (e.key === 'ArrowUp') { e.preventDefault();
+                    setSearchActive((a) => Math.max(a - 1, 0)); }
+                }} />
+              {searchQuery && (
+                <button className="search-clear" title="清除搜索"
+                  onClick={() => { setSearchQuery(''); setSearchDebounced('');
+                    searchInputRef.current?.focus(); }}>✕</button>
+              )}
+            </div>
+            {searchOpen && (
+              <div className="search-results" role="listbox">
+                {searchHits.length === 0 ? (
+                  <div className="search-empty">没有找到「{searchDebounced.trim()}」相关的视频</div>
+                ) : (
+                  <>
+                    <div className="search-head">找到 {searchHits.length} 个视频</div>
+                    {searchHits.map((hit, i) => (
+                      <div key={hit.path} role="option" aria-selected={i === searchActive}
+                        className={`search-item${i === searchActive ? ' active' : ''}${hit.path === current ? ' current' : ''}`}
+                        title={remarkTooltip(hit.path, remarks)}
+                        onMouseEnter={() => setSearchActive(i)}
+                        onClick={() => playSearchHit(hit)}
+                        onContextMenu={(e) => openCtxMenu(e, hit.path)}>
+                        <span className="search-item-main">
+                          <span className="search-item-name">{hit.label}</span>
+                          <span className="search-item-sub">
+                            {hit.remark ? hit.originalName : hit.path}</span>
+                        </span>
+                        <span className="search-badges">
+                          {hit.listNames.map((n) => (
+                            <span key={n} className="search-badge" title={n}>{n}</span>))}
+                          {hit.inHistory && <span className="search-badge dim">历史</span>}
+                        </span>
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
           <div className="top-actions">
             <button onClick={async () => addAndPlay(await window.tyt.openFiles() as string[])}>打开文件</button>
             <button onClick={async () => addAndPlay(await window.tyt.openFolder() as string[])}>打开文件夹</button>
@@ -625,8 +774,14 @@ export default function App() {
                   onClick={() => playIndex(prevIndex(currentIndex))}>⏮</button>
                 <button className="play-btn" title="播放/暂停 (空格)" onClick={togglePause} disabled={!playing}>
                   {st.paused || !st.started ? '▶' : '⏸'}</button>
-                <button title="下一集" disabled={nextIndex(currentIndex, playlist.length) < 0}
-                  onClick={() => playIndex(nextIndex(currentIndex, playlist.length))}>⏭</button>
+                <button title="下一集"
+                  disabled={manualNext(sanitizePlayMode(prefs.playMode), currentIndex, playlist.length) < 0}
+                  onClick={() => playIndex(manualNext(
+                    sanitizePlayMode(prefs.playMode), currentIndex, playlist.length))}>⏭</button>
+                <button title={`播放模式：${PLAY_MODE_LABEL[sanitizePlayMode(prefs.playMode)]}（点击切换）`}
+                  onClick={() => savePrefs({
+                    playMode: cyclePlayMode(sanitizePlayMode(prefs.playMode)) })}>
+                  {PLAY_MODE_LABEL[sanitizePlayMode(prefs.playMode)]}</button>
                 <button title="停止" onClick={stop} disabled={!playing}>⏹</button>
                 <span className="time">{formatTime(seekDrag ?? displayPos)} / {duration > 0 ? formatTime(duration) : (st.live ? '直播' : '--:--')}</span>
                 <span className="now-name" title={playing ? remarkTooltip(current, remarks) : ''}
@@ -656,6 +811,8 @@ export default function App() {
                 <button title="截图 (Ctrl+S)：保存当前画面到图片/tyt-player，带字幕"
                   disabled={!playing || !st.started || !!st.audioOnly || (playing && isAudioPath(current))}
                   onClick={() => void takeScreenshot()}>📷 截图</button>
+                <button title="媒体信息" disabled={!playing}
+                  onClick={() => void openInfoSheet(current)}>ⓘ 信息</button>
                 <button title="全屏 (F / 双击画面)" onClick={() => setFullscreenUi(true)}>⛶</button>
               </div>
             </div>
@@ -702,9 +859,21 @@ export default function App() {
                 {pruneMsg && <div className="prune-msg">{pruneMsg}</div>}
                 <div className="panel-list">
                   {playlist.map((p, i) => (
-                    <div key={`${p}-${i}`} className={`panel-item${p === current ? ' current' : ''}`}
+                    <div key={`${p}-${i}`}
+                      className={`panel-item${p === current ? ' current' : ''}${dragIndex === i ? ' dragging' : ''}${dragOverIndex === i && dragIndex !== null && dragIndex !== i ? ' drag-over' : ''}`}
+                      draggable
+                      onDragStart={(e) => { setDragIndex(i);
+                        e.dataTransfer.setData('text/plain', String(i));
+                        e.dataTransfer.effectAllowed = 'move'; }}
+                      onDragOver={(e) => { e.preventDefault(); e.stopPropagation();
+                        setDragOverIndex(i); }}
+                      onDrop={(e) => { e.preventDefault(); e.stopPropagation();
+                        if (dragIndex !== null)
+                          savePlaylist(moveItem(playlist, dragIndex, i));
+                        setDragIndex(null); setDragOverIndex(null); }}
+                      onDragEnd={() => { setDragIndex(null); setDragOverIndex(null); }}
                       onDoubleClick={() => playIndex(i)} onContextMenu={(e) => openCtxMenu(e, p)}
-                      title={remarkTooltip(p, remarks)}>
+                      title={`${remarkTooltip(p, remarks)}\n（拖拽可排序）`}>
                       <span className="idx">{p === current ? '▶' : i + 1}</span>
                       <span className="pname">{displayLabel(p, remarks)}</span>
                       <button className="link" onClick={() => savePlaylist(playlist.filter((_, j) => j !== i))}>删除</button>
@@ -748,6 +917,7 @@ export default function App() {
               setCtxMenu(null);
             }}>清除备注</button>
           )}
+          <button onClick={() => void openInfoSheet(ctxMenu.path)}>媒体信息</button>
           <div className="ctx-sep" />
           <div className="ctx-head">添加到列表</div>
           {playlists.map((l) => {
@@ -793,6 +963,51 @@ export default function App() {
           </div>
         </div>
       )}
+      {infoSheet && (() => {
+        const isCurrent = infoSheet.path === current;
+        const info = isCurrent ? st.info : null;
+        const dur = isCurrent ? duration
+          : (history.find((h) => h.path === infoSheet.path)?.duration || 0);
+        const bitrate = infoSheet.size > 0 && dur > 0
+          ? `${(infoSheet.size * 8 / dur / 1e6).toFixed(2)} Mbps` : '';
+        const inLists = playlists.filter((l) => l.items.includes(infoSheet.path))
+          .map((l) => l.name);
+        const rows: [string, string][] = [
+          ['名称', displayLabel(infoSheet.path, remarks)],
+          ...(remarkOf(remarks, infoSheet.path)
+            ? [['原名称', displayName(infoSheet.path)] as [string, string]] : []),
+          ['路径', infoSheet.path],
+          ...(inLists.length ? [['所在列表', inLists.join('、')] as [string, string]] : []),
+          ['文件大小', infoSheet.size > 0 ? formatBytes(infoSheet.size) : '网络资源 / 未知'],
+          ...(dur > 0 ? [['时长', formatTime(dur)] as [string, string]] : []),
+          ...(bitrate ? [['平均码率', bitrate] as [string, string]] : []),
+          ...(info ? [
+            ['容器格式', info.format] as [string, string],
+            ...(info.width > 0 ? [['分辨率', `${info.width} × ${info.height}`] as [string, string],
+              ['视频编码', info.videoCodec] as [string, string]] : []),
+            ...(info.audioCodec && info.audioCodec !== '-'
+              ? [['音频编码', `${info.audioCodec}${info.sampleRate ? ` · ${info.sampleRate} Hz` : ''}${info.channels ? ` · ${info.channels} 声道` : ''}`] as [string, string]] : []),
+          ] : [['编码信息', isCurrent ? '正在打开，稍后再看' : '播放这个视频后可查看分辨率/编码'] as [string, string]]),
+        ];
+        return (
+          <div className="modal-mask" onClick={() => setInfoSheet(null)}>
+            <div className="modal info-sheet" onClick={(e) => e.stopPropagation()}>
+              <h3>媒体信息</h3>
+              <div className="info-rows">
+                {rows.map(([k, v]) => (
+                  <div key={k} className="info-row">
+                    <span className="info-key">{k}</span>
+                    <span className="info-value" title={v}>{v}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="modal-actions">
+                <button className="primary" onClick={() => setInfoSheet(null)}>关闭</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       {urlOpen && (
         <div className="modal-mask" onClick={() => setUrlOpen(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
@@ -819,7 +1034,23 @@ export default function App() {
             <p>网络：{proxyInfo}（自动跟随 Windows 系统代理，本地文件不走代理）</p>
             <p>数据目录：{about.dataDir}（卸载保留历史/播放列表）</p>
             <p>诊断日志：{about.logsDir}\player.log（播放卡顿时可直接回传）</p>
-            <p>截图：播放中点「📷 截��」或按 Ctrl+S，当前画面按视频原始分辨率存为 PNG 到图片/tyt-player，文件名带片名（备注优先）和时间；外挂字幕正在显示时会一并截入。</p>
+            <p>截图：播放中点「📷 截图」或按 Ctrl+S，当前画面按视频原始分辨率存为 PNG 到图片/tyt-player，文件名带片名（备注优先）和时间；外挂字幕正在显示时会一并截入。</p>
+            <p>搜索：顶栏搜索框按备注名/文件名/路径找所有列表与历史里的视频，点击直接播放。播放模式：控制栏切换顺序/列表循环/单曲循环/随机。播放列表条目可拖拽排序，右键可看媒体信息。</p>
+            <h3 className="about-sub">快捷键一览</h3>
+            <div className="shortcut-rows">
+              {([
+                ['空格', '播放 / 暂停'], ['← / →', '快退 / 快进 10 秒'],
+                ['↑ / ↓', '音量增 / 减'], ['滚轮（画面上）', '音量'],
+                ['F 或双击画面', '全屏 / 退出全屏'], ['Esc', '退出全屏 / 关闭弹窗与搜索'],
+                ['M', '静音 / 恢复声音'], ['Ctrl+S', '截图'],
+                ['搜索框内 ↑↓ + 回车', '选择并播放搜索结果'],
+              ] as [string, string][]).map(([k, v]) => (
+                <div key={k} className="info-row">
+                  <span className="info-key">{k}</span>
+                  <span className="info-value">{v}</span>
+                </div>
+              ))}
+            </div>
             <div className="modal-actions">
               <button onClick={() => void window.tyt.openLogDir()}>打开日志目录</button>
               <button className="primary" onClick={() => setAbout(null)}>关闭</button>
