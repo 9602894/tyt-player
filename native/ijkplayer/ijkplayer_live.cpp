@@ -637,11 +637,12 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       Sleep(100);retries++;continue;}
     int vi=av_find_best_stream(ic,AVMEDIA_TYPE_VIDEO,-1,-1,nullptr,0);
     int ai=av_find_best_stream(ic,AVMEDIA_TYPE_AUDIO,-1,vi,nullptr,0);
-    // Skip find_stream_info when open already yielded complete
-    // codecpar + per-stream start_time (the common TS case): it
-    // re-reads up to analyzeduration of stream before threads start
-    // (log: find->threads 0.23-1.89s). Only probe more when audio,
-    // dimensions, sample rate or start_time are still missing.
+    // Skip find_stream_info ONLY for live paths (relay / non-seekable
+    // network) when open already yielded complete codecpar +
+    // per-stream start_time (the common live TS case): it re-reads
+    // up to analyzeduration of stream before threads start (log:
+    // find->threads 0.23-1.89s). Local files and file-like VOD must
+    // probe -- see needInfo below (duration/seekable depend on it).
     auto streamReady=[&](int idx,bool video)->bool{
       if(idx<0||!ic->streams[idx]->codecpar)return false;
       auto*cp=ic->streams[idx]->codecpar;
@@ -649,10 +650,35 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       if(ic->streams[idx]->start_time==AV_NOPTS_VALUE)return false;
       return video?(cp->width>0&&cp->height>0)
                   :(cp->sample_rate>0&&cp->ch_layout.nb_channels>0);};
+    // Header duration without probing: ic->duration is only filled
+    // by estimate_timings inside avformat_find_stream_info (or by a
+    // few demuxers from container metadata); per-stream duration
+    // comes from the track table (mp4/mkv/avi). CI 2026-12-30:
+    // skipping find_stream_info for a local mp4 left duration=-1,
+    // seekable=0 -- progress bar/seek/resume all dead.
+    auto headerDurSec=[&]()->double{
+      if(ic->duration>0)return ic->duration/(double)AV_TIME_BASE;
+      double best=-1; int idxs[2]={vi,ai};
+      for(int k=0;k<2;k++){int idx=idxs[k];
+        if(idx>=0&&ic->streams[idx]->duration>0){
+          double d=ic->streams[idx]->duration*av_q2d(ic->streams[idx]->time_base);
+          if(d>best)best=d;}}
+      return best;};
+    bool streamsOk=streamReady(vi,true)&&ai>=0&&streamReady(ai,false);
+    // ijkplayer/ffplay always find_stream_info before prepare.
+    // Local files: always (probe caps 1MB/1s on local disk are
+    // fast; duration/seekable estimation needs it -- ts/ogg/mp3
+    // duration only exists after estimate_timings). Direct network
+    // file-like VOD (seekable IO = HTTP Range): probe when the
+    // header carries no duration. Relay live/HLS and non-seekable
+    // live keep the skip: no start-latency regression there, the
+    // controller owns relay seek/duration.
+    bool fileLikeVod=!isRelay&&ic->pb&&ic->pb->seekable;
+    bool needInfo=!streamsOk||isLocal||(fileLikeVod&&headerDurSec()<=0);
     bool didFindInfo=false;
-    if(streamReady(vi,true)&&ai>=0&&streamReady(ai,false)){
-      char b[128];snprintf(b,sizeof b,"step find_stream_info skipped openMs=%lld",
-        (long long)((av_gettime()-openT0)/1000));out(b);
+    if(!needInfo){
+      char b[160];snprintf(b,sizeof b,"step find_stream_info skipped openMs=%lld headerDur=%.3f",
+        (long long)((av_gettime()-openT0)/1000),headerDurSec());out(b);
     }else{
       out("step find_stream_info"); didFindInfo=true;
       if(avformat_find_stream_info(ic,nullptr)<0){avformat_close_input(&ic);Sleep(100);retries++;continue;}
@@ -721,10 +747,22 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     // bar instead of pretending. Relay HLS/TS-file seek is handled
     // by the controller restarting the relay at an offset.
     double durSec=ic->duration>0?ic->duration/(double)AV_TIME_BASE:-1;
+    // Fallback: track-table stream duration (mp4/mkv/avi) when the
+    // container duration was not estimated. Stream duration is a
+    // length in stream time_base; position is rebased to
+    // start_time, so do not add the start offset here.
+    double streamDur=-1;
+    {int idxs[2]={vi,ai};
+     for(int k=0;k<2;k++){int idx=idxs[k];
+       if(idx>=0&&ic->streams[idx]->duration>0){
+         double d=ic->streams[idx]->duration*av_q2d(ic->streams[idx]->time_base);
+         if(d>streamDur)streamDur=d;}}}
+    if(durSec<=0)durSec=streamDur;
     bool isHls=ic->iformat&&ic->iformat->name&&strstr(ic->iformat->name,"hls");
-    int seekable=(durSec>0&&((ic->pb&&ic->pb->seekable)||isHls))?1:0;
+    int seekable=(durSec>0&&(isLocal||(ic->pb&&ic->pb->seekable)||isHls))?1:0;
     g_durSec=durSec; g_seekable=seekable; g_posSec=seekSec>0?seekSec:0;
-    {char b[128];snprintf(b,sizeof b,"seekinfo seekable=%d duration=%.3f",seekable,durSec);out(b);}
+    {char b[192];snprintf(b,sizeof b,"seekinfo seekable=%d duration=%.3f findInfo=%d streamDur=%.3f local=%d",
+      seekable,durSec,didFindInfo?1:0,streamDur,isLocal?1:0);out(b);}
     if(seekSec>0.5){
       if(seekable){
         int64_t ts=llround(seekSec*AV_TIME_BASE)+(ic->start_time!=AV_NOPTS_VALUE?ic->start_time:0);
@@ -876,9 +914,21 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     out("step threads started");
 
     std::thread pth([&]{ auto lastPerf=av_gettime(); long long lastFrames=0,lastRead=0;
+      // First perf ~0.5s in, then 2s cadence: diagnostics (and the
+      // CI player.log gate) must see perf within the first seconds
+      // of playback, not only after a full 2s interval. CI
+      // 2026-12-30 app-host exited before any perf line existed.
+      long long perfIntervalUs=500000;
       while(!perfStop.load()&&gen==g_gen.load()&&!g_quit.load()){
         Sleep(100); auto now=av_gettime();
-        if(now-lastPerf<=2000000)continue;
+        // position() must track playback between perf lines (the
+        // progress bar / pause / speed checks poll it): refresh
+        // every 100ms from the same sources perf reports.
+        {double clk0=haveAudio?audclk.get():NAN;
+         double pos0=lastRenderPts.load()>=0?lastRenderPts.load():(isnan(clk0)?-1:clk0);
+         if(pos0>=0)g_posSec=pos0;}
+        if(now-lastPerf<=perfIntervalUs)continue;
+        perfIntervalUs=2000000;
         double el=(now-lastPerf)/1e6;
         double clk=haveAudio?audclk.get():NAN;
         char b[512];
@@ -1065,6 +1115,9 @@ static napi_value jsLoadImpl(napi_env env,napi_callback_info info){ nlog("jsLoad
   {std::lock_guard<std::mutex>lk(g_proxyMtx); g_proxyUrl=proxy;}
   g_profile=(prof.find("-hls")!=std::string::npos?2:0);
   g_paused=false; g_loadT0=av_gettime();
+  // New source: never let position() report the previous file's
+  // duration/seekable while this one is still opening.
+  g_durSec=-1; g_seekable=0; g_posSec=seekSec>0?seekSec:0;
   {std::lock_guard<std::mutex>lk(g_subMtx); g_subText.clear();}
   // Async stop+play on a loader thread: joining old threads on the
   // main thread froze the UI on every channel switch. Loader does

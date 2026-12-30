@@ -59,6 +59,22 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(line('播放列表')).toEqual([...PLAYLIST_EXTS].sort());
     expect(MEDIA_EXTS.length).toBe(VIDEO_EXTS.length + AUDIO_EXTS.length + PLAYLIST_EXTS.length);
   });
+  it('local/VOD duration+seekable: find_stream_info not skipped (CI 2026-12-30)', () => {
+    const native = read('native/ijkplayer/ijkplayer_live.cpp');
+    // Local files always probe; direct file-like VOD probes when the
+    // header has no duration; relay/live keep the fast skip.
+    expect(native).toContain('bool needInfo=!streamsOk||isLocal||(fileLikeVod&&headerDurSec()<=0)');
+    expect(native).toContain('bool fileLikeVod=!isRelay&&ic->pb&&ic->pb->seekable');
+    // Duration falls back to track-table stream duration, and local
+    // files with a real duration report seekable.
+    expect(native).toContain('if(durSec<=0)durSec=streamDur');
+    expect(native).toContain('int seekable=(durSec>0&&(isLocal||');
+    // First perf line ~0.5s in, position() refreshed between perfs.
+    expect(native).toContain('long long perfIntervalUs=500000');
+    expect(native).toContain('if(pos0>=0)g_posSec=pos0');
+    // New load never reports the previous file duration/seekable.
+    expect(native).toContain('g_durSec=-1; g_seekable=0;');
+  });
   it('honest kernel wording in README/about', () => {
     expect(read('README.md')).toContain('没有官方 ijkplayer 内核');
     expect(read('src/renderer/App.tsx')).toContain('不是官方 ijkplayer');
