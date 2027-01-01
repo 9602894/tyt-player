@@ -356,7 +356,7 @@ describe('product identity + single ijkplayer kernel', () => {
     // over the panel.
     expect((app.match(/onContextMenu=\{\(e\) => openCtxMenu\(e, /g) || []).length).toBe(4);
     expect(app).toContain('e.preventDefault(); e.stopPropagation();');
-    expect(app).toContain('window.innerWidth - 176');
+    expect(app).toContain('window.innerWidth - 288');
     expect(app).toContain("'修改备注…' : '备注…'");
     expect(app).toContain('<span className="ctx-label">清除备注</span>');
     // Editor is a renderer modal: pre-hide + gate effect, so
@@ -673,5 +673,31 @@ describe('fullscreen UX + restore-last (user 2027-01-01)', () => {
       'restore-pending', 'restore-noautoplay', 'restore-last'])
       expect(main, step).toContain(step);
     expect(ps1).toContain('TYT_CI_AUTOPLAY');
+  });
+
+  it('long lists scroll by wheel and scrollbar drag (user 2027-01-01 22:04)', () => {
+    const css = read('src/renderer/styles.css');
+    const app = read('src/renderer/App.tsx');
+    const main = read('src/main/index.ts');
+    // Panel list must shrink inside the panel and scroll.
+    expect(css).toContain('.panel-list { flex: 1; min-height: 0; overflow-y: auto;');
+    expect(css).toContain('overscroll-behavior: contain');
+    // 添加到列表 / list dropdown rows must not flex-shrink away
+    // the overflow (that squished rows and killed scrolling).
+    expect(css).toContain('.ctx-menu > *, .pop-menu > * { flex: none; }');
+    // Grabbable scrollbar thumb on the scrollable lists.
+    expect(css).toContain('.panel-list::-webkit-scrollbar');
+    expect(css).toContain('width: 10px');
+    // Ctx menu clamped by estimated height, not a fixed 360px.
+    expect(app).toContain('stateRef.current.playlists.length * 37');
+    expect(app).not.toContain('window.innerHeight - 360');
+    // Scrolling near the bottom grows the render page; drag
+    // reorder auto-scrolls at the edges.
+    expect(app).toContain('el.scrollHeight - 240');
+    expect(app).toContain('el.scrollTop -= 14');
+    // CI real-path scroll steps exist.
+    for (const step of ['panel-scroll:ok', 'panel-wheel-no-volume:ok',
+      'ctx-scroll:ok', 'pop-scroll:ok', 'seedManyLists(40, 120)'])
+      expect(main, step).toContain(step);
   });
 });

@@ -616,8 +616,22 @@ export default function App() {
       pending: () => pendingRef.current,
       history: () => stateRef.current.history,
       fsBarVisible: () => fsBarVisible,
+      // CI scroll test: pad the active list + add many lists so
+      // panel / ctx-menu / dropdown overflow must scroll.
+      seedManyLists: (extraLists: number, padItems: number) => {
+        const cur = stateRef.current.playlists;
+        const lists = cur.map((l) => l.id === stateRef.current.activeListId
+          ? { ...l, items: [...l.items,
+              ...Array.from({ length: padItems },
+                (_, i) => `C:\\ci-scroll\\item-${i}.mp4`)] }
+          : l);
+        for (let i = 0; i < extraLists; i++)
+          lists.push({ id: `ci-scroll-list-${i}`,
+            name: `CI滚动列表${i}`, items: [] });
+        savePlaylists(lists, stateRef.current.activeListId);
+      },
     };
-  }, [displayPos, fsBarVisible, playIndex, savePrefs, seekTo]);
+  }, [displayPos, fsBarVisible, playIndex, savePrefs, savePlaylists, seekTo]);
 
   const pokeControls = useCallback(() => {
     setControlsVisible(true);
@@ -795,9 +809,15 @@ export default function App() {
   // start playback -- it only opens this menu.
   const openCtxMenu = (e: React.MouseEvent, item: PlaylistItem) => {
     e.preventDefault(); e.stopPropagation();
+    // Clamp by the menu's real estimated height: with many
+    // lists （添加到列表 rows) it reaches 70vh, and the old
+    // fixed 360px clamp let its bottom (and scrollbar) fall
+    // off-screen so the tail lists were unreachable.
+    const estH = Math.min(window.innerHeight * 0.7,
+      200 + stateRef.current.playlists.length * 37);
     setCtxMenu({ path: itemPath(item), item,
-      x: Math.max(8, Math.min(e.clientX, window.innerWidth - 176)),
-      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 360)) });
+      x: Math.max(8, Math.min(e.clientX, window.innerWidth - 288)),
+      y: Math.max(8, Math.min(e.clientY, window.innerHeight - estH - 8)) });
   };
   useEffect(() => {
     if (!ctxMenu) return;
@@ -1150,7 +1170,24 @@ export default function App() {
                     onClick={() => void pruneAlive()}>保活</button>
                 </div>
                 {pruneMsg && <div className="prune-msg">{pruneMsg}</div>}
-                <div className="panel-list">
+                <div className="panel-list"
+                  onScroll={(e) => {
+                    // Wheel/scrollbar through a long list: grow
+                    // the render page as the bottom nears instead
+                    // of forcing a 显示更多 click mid-scroll.
+                    const el = e.currentTarget;
+                    if (el.scrollTop + el.clientHeight > el.scrollHeight - 240)
+                      setVisibleCount((c) => Math.min(playlist.length, c + 500));
+                  }}
+                  onDragOver={(e) => {
+                    // Drag-reorder near the edges auto-scrolls
+                    // the list, so sorting and scrolling compose.
+                    if (dragIndex === null) return;
+                    const el = e.currentTarget;
+                    const r = el.getBoundingClientRect();
+                    if (e.clientY < r.top + 36) el.scrollTop -= 14;
+                    else if (e.clientY > r.bottom - 36) el.scrollTop += 14;
+                  }}>
                   {playlist.slice(0, visibleCount).map((item, i) => {
                     const path = itemPath(item);
                     const group = itemGroup(item);

@@ -867,6 +867,108 @@ async function runSelfTest(): Promise<void> {
       { key: 'Escape', bubbles: true }))`);
     await waitFor(`!document.querySelector('.app.fs') &&
       !document.querySelector('.fs-bar')`, 15000, 'fs-bar-exit');
+    // 列表滚动 (user 2027-01-01 22:04 把视频添加到列表时列表
+    // 足够多要能滑轮/拖动): seed 120 extra items + 40 extra
+    // lists, then the panel list, the right-click 添加到列表
+    // menu and the list dropdown must all overflow AND scroll
+    // (scrollHeight > clientHeight, scrollTop moves, visible
+    // rows change, tail row reachable). Wheel over the panel
+    // must not change volume (that handler is stage-only).
+    await js(`window.__tyt.seedManyLists(40, 120)`);
+    await waitFor(`document.querySelectorAll('.panel-item').length > 100`,
+      10000, 'scroll-seed');
+    {
+      const r = (await js(`(() => {
+        const el = document.querySelector('.panel-list');
+        const firstTop = el.querySelector('.panel-item')
+          .getBoundingClientRect().top;
+        const out = { scrollH: el.scrollHeight, clientH: el.clientHeight,
+          overflowY: getComputedStyle(el).overflowY };
+        el.scrollTop = el.scrollHeight;
+        out.scrolled = el.scrollTop;
+        out.firstMoved = el.querySelector('.panel-item')
+          .getBoundingClientRect().top < firstTop - 100;
+        const items = el.querySelectorAll('.panel-item');
+        const last = items[items.length - 1].getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        out.lastVisible = last.bottom <= box.bottom + 2
+          && last.top >= box.top - 2;
+        el.scrollTop = 0;
+        return out; })()`)) as { scrollH: number; clientH: number;
+          overflowY: string; scrolled: number; firstMoved: boolean;
+          lastVisible: boolean };
+      if (!(r.scrollH > r.clientH && r.overflowY === 'auto'
+          && r.scrolled > 100 && r.firstMoved && r.lastVisible))
+        throw new Error(`panel-list not scrollable ${JSON.stringify(r)}`);
+      steps.push('panel-scroll:ok');
+    }
+    {
+      const v0 = (await js(`window.__tyt.volume()`)) as number;
+      await js(`document.querySelector('.panel-list')?.dispatchEvent(
+        new WheelEvent('wheel', { bubbles: true, deltaY: 300 }))`);
+      await new Promise((r) => setTimeout(r, 400));
+      const v1 = (await js(`window.__tyt.volume()`)) as number;
+      if (v1 !== v0)
+        throw new Error(`wheel over playlist changed volume ${v0}->${v1}`);
+      steps.push('panel-wheel-no-volume:ok');
+    }
+    await js(`(() => { const item = document.querySelector('.panel-item');
+      const r = item.getBoundingClientRect();
+      item.dispatchEvent(new MouseEvent('contextmenu',
+        { bubbles: true, clientX: r.right - 10, clientY: r.top + 10 })); })()`);
+    await waitFor(`!!document.querySelector('.ctx-menu')`, 10000, 'scroll-ctx-open');
+    {
+      const r = (await js(`(() => {
+        const el = document.querySelector('.ctx-menu');
+        const out = { scrollH: el.scrollHeight, clientH: el.clientHeight,
+          rows: el.querySelectorAll('button').length,
+          bottom: el.getBoundingClientRect().bottom,
+          vh: window.innerHeight };
+        el.scrollTop = el.scrollHeight;
+        out.scrolled = el.scrollTop;
+        const btns = el.querySelectorAll('button');
+        const last = btns[btns.length - 1].getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        out.lastVisible = last.bottom <= box.bottom + 2
+          && last.top >= box.top - 2;
+        out.lastName = btns[btns.length - 1].textContent;
+        return out; })()`)) as { scrollH: number; clientH: number;
+          rows: number; bottom: number; vh: number; scrolled: number;
+          lastVisible: boolean; lastName: string };
+      if (!(r.rows > 40 && r.scrollH > r.clientH && r.scrolled > 100
+          && r.lastVisible && r.bottom <= r.vh + 2
+          && String(r.lastName).includes('CI滚动列表39')))
+        throw new Error(`ctx-menu not scrollable ${JSON.stringify(r)}`);
+      steps.push('ctx-scroll:ok');
+    }
+    await js(`document.querySelector('.panel-tabs')
+      .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
+    await waitFor(`!document.querySelector('.ctx-menu')`, 10000, 'scroll-ctx-close');
+    await js(`document.querySelector('.list-select .pop-select-btn')?.click()`);
+    await waitFor(`!!document.querySelector('.pop-menu')`, 10000, 'scroll-pop-open');
+    {
+      const r = (await js(`(() => {
+        const el = document.querySelector('.pop-menu');
+        const out = { scrollH: el.scrollHeight, clientH: el.clientHeight,
+          rows: el.querySelectorAll('.pop-item').length };
+        el.scrollTop = el.scrollHeight;
+        out.scrolled = el.scrollTop;
+        const items = el.querySelectorAll('.pop-item');
+        const last = items[items.length - 1].getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        out.lastVisible = last.bottom <= box.bottom + 2
+          && last.top >= box.top - 2;
+        return out; })()`)) as { scrollH: number; clientH: number;
+          rows: number; scrolled: number; lastVisible: boolean };
+      if (!(r.rows > 40 && r.scrollH > r.clientH && r.scrolled > 100
+          && r.lastVisible))
+        throw new Error(`pop-menu not scrollable ${JSON.stringify(r)}`);
+      steps.push('pop-scroll:ok');
+    }
+    await js(`document.querySelector('.panel-tabs')
+      .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))`);
+    await waitFor(`!document.querySelector('.pop-menu')`, 10000, 'scroll-pop-close');
     // Screenshot with controls forced visible: pause (controls stay
     // shown while paused) + mousemove poke. capturePage cannot see
     // the native owned-popup picture (that area is black), so the
