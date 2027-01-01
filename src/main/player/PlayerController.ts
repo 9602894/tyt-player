@@ -1290,7 +1290,25 @@ export class PlayerController {
     if (!this.started) { this.L('暂停忽略（尚未开始播放，正在打开）'); return; }
     this.paused = paused;
     try { this.addon?.pause?.(paused); } catch { /* ignore */ }
-    if (paused) this.pumpPrewarm();
+    if (paused) {
+      // Sync the display position to the actual frozen point
+      // now: seekState.position only refreshes on perf lines
+      // (2s cadence), so pausing between perfs left the UI at a
+      // stale position and the next perf made it jump forward
+      // while paused (CI 53134589051 pause 0.467->1.467).
+      // Native pause() returns only after render+audio ack the
+      // freeze, and position() is refreshed every 100ms from
+      // lastRenderPts, so this is the true freeze point.
+      try {
+        const p = this.addon?.position?.();
+        if (p && this.seekState.kind === 'direct' && p.position >= 0) {
+          const pos = Math.max(0, p.position - (this.posEpochBase || 0));
+          this.nativePos = pos;
+          this.setSeek({ position: pos });
+        }
+      } catch { /* ignore */ }
+      this.pumpPrewarm();
+    }
     this.L(paused ? '暂停' : '继续播放'); this.emit();
   }
   setSpeed(x: number): void { try { this.addon?.speed?.(x); } catch { /* ignore */ } this.L(`倍速 ${x}`); }

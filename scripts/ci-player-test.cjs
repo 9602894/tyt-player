@@ -271,7 +271,8 @@ async function main() {
   // 极速 timing breakdown: one line naming every segment
   // (stopOld/prefetch/openStartAt/find/codecs/firstVPkt/
   // firstAPkt/aPktsBeforeV/firstVFrame/firstRenderTry).
-  const fnTiming = lines.slice(mark).find((l) => l.startsWith('step timing '));
+  const fnTiming = await waitFor((l) => l.startsWith('step timing '),
+    10000, 'fragnomfra timing breakdown', mark);
   assert(fnTiming && /stopOld=\d+/.test(fnTiming) && /firstVPkt=\d+/.test(fnTiming)
     && /aPktsBeforeV=\d+/.test(fnTiming) && /firstVFrame=\d+/.test(fnTiming),
     'fragnomfra timing breakdown missing: ' + fnTiming);

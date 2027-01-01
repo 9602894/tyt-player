@@ -271,6 +271,14 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('frag index prewarm start (idle, lowest priority)');
     expect(ci).toContain('prewarm PASS firstFrameMs=');
     expect(ci).toContain('fnFirstMs < 3000');
+    // CI 53134589051: tsfn max_queue_size=1 dropped the timing
+    // line behind 'started' and perf lines behind bursts;
+    // pause display position must sync to the freeze point
+    // instead of jumping on the next perf catch-up.
+    expect(native).toContain('name,0,4096,nullptr');
+    expect(native).not.toContain('name,0,1,nullptr');
+    expect(ctl).toContain('Sync the display position to the actual frozen point');
+    expect(ci).toContain("'fragnomfra timing breakdown', mark");
   });
   it('保活 button after every 清空, main-process prune + persist', () => {
     const app = read('src/renderer/App.tsx');

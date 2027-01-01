@@ -2626,7 +2626,12 @@ static napi_value jsInitImpl(napi_env env,napi_callback_info info){ nlog("jsInit
   {std::lock_guard<std::mutex>lk(g_tsfnMtx);
    if(!g_tsfn){ napi_value name=nullptr;
     napi_create_string_utf8(env,"ijkplayer-kernel",NAPI_AUTO_LENGTH,&name);
-    if(!name||napi_create_threadsafe_function(env,argv[2],nullptr,name,0,1,nullptr,nullptr,nullptr,callJs,&g_tsfn)!=napi_ok||!g_tsfn){
+    // max_queue_size must hold a startup burst: with 1, the
+    // nonblocking out() calls behind a queued line were dropped
+    // (CI 53134589051: 'started' delivered, the 'step timing'
+    // line right after it vanished; perf lines dropped the same
+    // way made pause position jump on catch-up).
+    if(!name||napi_create_threadsafe_function(env,argv[2],nullptr,name,0,4096,nullptr,nullptr,nullptr,callJs,&g_tsfn)!=napi_ok||!g_tsfn){
       g_tsfn=nullptr; napi_throw_error(env,nullptr,"create_threadsafe_function failed");return nullptr;}
     napi_unref_threadsafe_function(env,g_tsfn); }}
   g_quit=false; g_disposed=false;
