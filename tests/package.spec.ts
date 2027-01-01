@@ -277,6 +277,15 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('frag index yield startup-in-flight');
     expect(native).toContain('jsPrewarmIndex');
     expect(native).toContain('frag index prewarm start (idle, lowest priority)');
+    // CI 53136014671: prewarm of an already-indexed file hit
+    // complete||running and returned silently -- no cache
+    // saved to the requested dir, no done line, queue stalled.
+    // Every prewarm request must answer done/skip.
+    expect(native).toContain('doneFromMemory=true');
+    expect(native).toContain('frag index prewarm join running');
+    expect(native).toContain('frag index prewarm skip %s');
+    expect(native).toContain('frag index prewarm skip no-moof');
+    expect(native).not.toContain('if(g_fragIdx.complete||g_fragIdx.running)return;');
     expect(ci).toContain('prewarm PASS firstFrameMs=');
     expect(ci).toContain('fnFirstMs < 3000');
     // CI 53134589051: tsfn max_queue_size=1 dropped the timing

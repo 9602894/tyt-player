@@ -1111,6 +1111,9 @@ struct FragIndexState{
   int64_t nextOff=-1;
   double exactDur=-1;
   bool complete=false, running=false, prewarm=false;
+  // Cache dir a prewarm request asked for when it joined an
+  // already-running walk (the walk captured its own dir).
+  std::string prewarmCacheDir;
   long long token=0;
 };
 static FragIndexState g_fragIdx;
@@ -1342,21 +1345,64 @@ static bool fragIndexerYield(const std::string& key,long long token,
   return alive();
 }
 static void startFragIndexer(const LocalAvioState& st,bool prewarm=false){
-  if(!st.fragNoMfra()||st.firstMoofOff<0||st.pathUtf8.empty())return;
+  if(!st.fragNoMfra()||st.firstMoofOff<0||st.pathUtf8.empty()){
+    // A prewarm request must always answer with a done/skip
+    // line or the controller queue stalls on this file.
+    if(prewarm)out("frag index prewarm skip no-moof");
+    return;
+  }
   std::string key=fragIndexKey(st);
   long long token=0; int64_t startOff=st.firstMoofOff;
+  bool doneFromMemory=false, joinedRunning=false;
+  std::vector<std::pair<double,int64_t>> memEntries;
+  double memDur=-1;
   {
     std::lock_guard<std::mutex>lk(g_fragIdx.m);
-    if(g_fragIdx.key==key){
-      if(g_fragIdx.complete||g_fragIdx.running)return;
-      startOff=g_fragIdx.nextOff>0?g_fragIdx.nextOff:st.firstMoofOff;
+    if(g_fragIdx.key==key&&g_fragIdx.complete&&
+       !g_fragIdx.entries.empty()&&g_fragIdx.exactDur>0){
+      if(!prewarm)return; // playback already has the index
+      // Already indexed in memory (just played, or cache was
+      // loaded): the old code returned silently, so prewarm
+      // never saved into the requested cache dir and never
+      // logged done -- CI 53136014671 timed out waiting for
+      // 'frag index done ... prewarm=1'. Persist the in-memory
+      // index to the requested dir and answer done.
+      memEntries=g_fragIdx.entries; memDur=g_fragIdx.exactDur;
+      doneFromMemory=true;
+    }else if(g_fragIdx.key==key&&g_fragIdx.running){
+      // Walk already running for this file: a prewarm request
+      // joins it (done line reports prewarm=1, cache also
+      // saved to the prewarm dir) instead of vanishing.
+      if(prewarm){
+        g_fragIdx.prewarm=true;
+        if(!st.cacheDir.empty())g_fragIdx.prewarmCacheDir=st.cacheDir;
+        joinedRunning=true;
+      }
+      // (joinedRunning log emitted after the lock below)
+      if(!joinedRunning)return;
     }else{
-      g_fragIdx.key=key; g_fragIdx.entries.clear();
-      g_fragIdx.nextOff=startOff; g_fragIdx.exactDur=-1;
-      g_fragIdx.complete=false;
+      if(g_fragIdx.key==key&&!g_fragIdx.complete)
+        startOff=g_fragIdx.nextOff>0?g_fragIdx.nextOff:st.firstMoofOff;
+      else{
+        g_fragIdx.key=key; g_fragIdx.entries.clear();
+        g_fragIdx.nextOff=startOff; g_fragIdx.exactDur=-1;
+        g_fragIdx.complete=false;
+      }
+      g_fragIdx.running=true; g_fragIdx.prewarm=prewarm;
+      g_fragIdx.prewarmCacheDir=prewarm?st.cacheDir:std::string();
+      token=++g_fragIdx.token;
     }
-    g_fragIdx.running=true; g_fragIdx.prewarm=prewarm;
-    token=++g_fragIdx.token;
+  }
+  if(joinedRunning){ out("frag index prewarm join running"); return; }
+  if(doneFromMemory){
+    bool saved=saveFragCache(st.cacheDir,st.pathUtf8,st.size,st.mtime,
+                             memDur,memEntries);
+    bool current=false;
+    { std::lock_guard<std::mutex>lk(g_curMtx); current=(g_curUrl==st.pathUtf8); }
+    char b[256];snprintf(b,sizeof b,
+      "frag index done entries=%zu dur=%.3f ms=0 current=%d cache=%d prewarm=1",
+      memEntries.size(),memDur,current?1:0,saved?1:0);out(b);
+    return;
   }
   std::string path=st.pathUtf8, cacheDir=st.cacheDir;
   int64_t size=st.size, mtime=st.mtime;
@@ -1364,11 +1410,25 @@ static void startFragIndexer(const LocalAvioState& st,bool prewarm=false){
   double intervalEst=st.fragIntervalSec;
   std::thread([key,token,startOff,path,cacheDir,size,mtime,scales,intervalEst,prewarm]{
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_LOWEST);
+    // A prewarm walk must always answer done/skip (unless it
+    // was superseded, where the controller requeues the file):
+    // a silent exit stalls the prewarm queue on this file.
+    auto answerPrewarmSkip=[&](const char* reason){
+      bool mine=false, effPrewarm=false;
+      { std::lock_guard<std::mutex>lk(g_fragIdx.m);
+        mine=g_fragIdx.token==token&&g_fragIdx.key==key;
+        effPrewarm=g_fragIdx.prewarm; }
+      if(mine&&effPrewarm){
+        char b[160];snprintf(b,sizeof b,
+          "frag index prewarm skip %s",reason);out(b);
+      }
+    };
     // Never compete with startup: first frame + 3s grace
     // before the first header read (see fragIndexerYield).
     if(!fragIndexerYield(key,token,path,true,prewarm)){
-      std::lock_guard<std::mutex>lk(g_fragIdx.m);
-      if(g_fragIdx.token==token)g_fragIdx.running=false;
+      { std::lock_guard<std::mutex>lk(g_fragIdx.m);
+        if(g_fragIdx.token==token)g_fragIdx.running=false; }
+      answerPrewarmSkip("aborted");
       return;
     }
     auto t0=av_gettime();
@@ -1377,8 +1437,9 @@ static void startFragIndexer(const LocalAvioState& st,bool prewarm=false){
       FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
       FILE_ATTRIBUTE_NORMAL|FILE_FLAG_RANDOM_ACCESS,nullptr);
     if(h==INVALID_HANDLE_VALUE){
-      std::lock_guard<std::mutex>lk(g_fragIdx.m);
-      if(g_fragIdx.token==token)g_fragIdx.running=false;
+      { std::lock_guard<std::mutex>lk(g_fragIdx.m);
+        if(g_fragIdx.token==token)g_fragIdx.running=false; }
+      answerPrewarmSkip("open-failed");
       return;
     }
     // Background IO priority: foreground demux reads win the
@@ -1438,9 +1499,15 @@ static void startFragIndexer(const LocalAvioState& st,bool prewarm=false){
     CloseHandle(h);
     std::vector<std::pair<double,int64_t>> entries;
     double exactDur=-1; bool done=false;
+    bool effPrewarm=prewarm; std::string pendingDir;
     {
       std::lock_guard<std::mutex>lk(g_fragIdx.m);
       if(g_fragIdx.token==token&&g_fragIdx.key==key){
+        // A prewarm request may have joined this walk after
+        // it started; its done line/cache dir count too.
+        effPrewarm=g_fragIdx.prewarm;
+        pendingDir=g_fragIdx.prewarmCacheDir;
+        g_fragIdx.prewarmCacheDir.clear();
         for(auto& e:batch)
           if(g_fragIdx.entries.empty()||e.second>g_fragIdx.entries.back().second)
             g_fragIdx.entries.push_back(e);
@@ -1465,13 +1532,20 @@ static void startFragIndexer(const LocalAvioState& st,bool prewarm=false){
       // cache= reports the actual save result, not merely
       // "cacheDir was passed" (that hid the mkdir failure).
       bool saved=saveFragCache(cacheDir,path,size,mtime,exactDur,entries);
+      if(!pendingDir.empty()&&pendingDir!=cacheDir)
+        saved=saveFragCache(pendingDir,path,size,mtime,exactDur,entries)&&saved;
       bool current=false;
       { std::lock_guard<std::mutex>lk(g_curMtx); current=(g_curUrl==path); }
       if(current)g_durSec=exactDur;
       char b[256];snprintf(b,sizeof b,
         "frag index done entries=%zu dur=%.3f ms=%lld current=%d cache=%d prewarm=%d",
         entries.size(),exactDur,(long long)((av_gettime()-t0)/1000),
-        current?1:0,saved?1:0,prewarm?1:0);out(b);
+        current?1:0,saved?1:0,effPrewarm?1:0);out(b);
+    }else{
+      // Walk broke early (unknown box/read error) or aborted:
+      // partial entries stay for seeks, but a prewarm queue
+      // waiting on this file must be released with a skip.
+      answerPrewarmSkip(aborted?"aborted":"incomplete");
     }
   }).detach();
 }
