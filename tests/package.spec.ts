@@ -206,6 +206,14 @@ describe('product identity + single ijkplayer kernel', () => {
     // Seek is splice-reopen, never avformat_seek_file (clamps
     // to fragment 1 silently in this mode).
     expect(native).toContain('resolveFragSeek(st,seekSec)');
+    // Estimate-scan candidate validation: i points at "moof",
+    // mfhd type is at i+8. The old i+8+4 compared version/
+    // flags, rejected every candidate, and seek fell back to
+    // from-start once indexing deferred past first frame
+    // (CI 53130358714 timeout fragnomfra splice seek land).
+    expect(native).toContain('memcmp(buf.data()+i+8,"mfhd",4)');
+    expect(native).not.toContain('memcmp(buf.data()+i+8+4,"mfhd",4)');
+    expect(native).toContain('frag seek estimate target=');
     expect(native).toContain('seek target=%.3f splice base=%.3f');
     expect(native).toContain('splice resolve failed, from start');
     // Duration estimate (mvhd/head bitrate) + background

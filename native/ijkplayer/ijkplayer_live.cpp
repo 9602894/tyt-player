@@ -1496,7 +1496,15 @@ static bool resolveFragSeek(LocalAvioState& st,double targetSec){
       if(candOff<st.firstMoofOff)continue;
       int64_t boxSize=be32at(buf.data()+i-4);
       if(boxSize<32||boxSize>64*1024*1024||candOff+boxSize>st.size)continue;
-      if(i+16>done||memcmp(buf.data()+i+8+4,"mfhd",4))continue;
+      // i points at "moof"; the mfhd child box follows the
+      // 8-byte moof header, so its type sits at i+8 (size at
+      // i+4). Checking i+12 compared against mfhd's
+      // version/flags and rejected every real candidate:
+      // estimate seek silently fell back to from-start,
+      // masked while the indexer finished before any seek
+      // and exposed once indexing deferred past first frame
+      // (CI 53130358714: splice seek never landed).
+      if(i+12>done||memcmp(buf.data()+i+8,"mfhd",4))continue;
       double t=moofTimeAt(st,candOff,boxSize);
       if(t<0)continue;
       // Following box must be a fragment-sequence box (or EOF):
