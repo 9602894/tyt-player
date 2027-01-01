@@ -212,7 +212,18 @@ describe('product identity + single ijkplayer kernel', () => {
     // throttled index + data-dir cache keyed path+size+mtime.
     expect(native).toContain('estimateFragDuration(st);');
     expect(native).toContain('startFragIndexer(lavio);');
-    expect(native).toContain('THREAD_PRIORITY_BELOW_NORMAL');
+    // Indexer must never starve startup (user 2027-01-01:
+    // firstFrameMs=22559, index done == first frame): lowest
+    // thread+IO priority, deferred until first frame + grace,
+    // yields while foreground queues run low.
+    expect(native).toContain('THREAD_PRIORITY_LOWEST');
+    expect(native).toContain('IoPriorityHintLow');
+    expect(native).toContain('frag index deferred until first frame + grace');
+    expect(native).toContain('frag index start afterFirstFrameMs=');
+    expect(native).toContain('frag index yield vq=');
+    expect(native).toContain('g_firstFrameGen=gen');
+    expect(ci).toContain('index starved startup');
+    expect(ci).toContain('fragnomfra index start order');
     expect(native).toContain('frag index cache hit entries=');
     expect(native).toContain('TYTFRAG1');
     // Cache save must create the cache dir recursively (a

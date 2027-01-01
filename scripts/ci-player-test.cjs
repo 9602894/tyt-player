@@ -260,7 +260,16 @@ async function main() {
   require('node:fs').rmSync(fragCacheDir, { recursive: true, force: true });
   mark = lines.length;
   addon.load(files.fragnomfra, 'ijkplayer', 0, '', false, fragCacheDir);
-  await waitFor((l) => l.startsWith('started '), 20000, 'fragnomfra started', mark);
+  const fnStarted = await waitFor((l) => l.startsWith('started '), 20000, 'fragnomfra started', mark);
+  // Background index must not starve startup (user 2027-01-01:
+  // openMs=0, firstFrameMs=22559, index done == first frame).
+  // First frame in time, indexer deferred, and its walk starts
+  // only after the started line.
+  const fnFirstMs = Number(/firstFrameMs=(\d+)/.exec(fnStarted || '')?.[1]);
+  assert(fnFirstMs >= 0 && fnFirstMs < 5000,
+    `fragnomfra firstFrameMs=${fnFirstMs} (index starved startup) ${fnStarted}`);
+  assert(lines.slice(mark).some((l) => l.startsWith('frag index deferred')),
+    'fragnomfra indexer not deferred until first frame');
   const fnOpen = lines.slice(mark).find((l) => l.startsWith('step open ext='));
   assert(fnOpen && fnOpen.includes('frag=1') && fnOpen.includes('mfra=0'),
     'fragnomfra not detected fragmented no-mfra: ' + fnOpen);
@@ -287,6 +296,10 @@ async function main() {
   const fnIdxDone = await waitFor((l) => l.startsWith('frag index done '),
     20000, 'fragnomfra index done', 0);
   assert(/cache=1/.test(fnIdxDone), 'fragnomfra index not cached: ' + fnIdxDone);
+  const fnIdxStartAt = lines.slice(mark).findIndex((l) => l.startsWith('frag index start '));
+  const fnStartedAt = lines.slice(mark).findIndex((l) => l.startsWith('started '));
+  assert(fnIdxStartAt > fnStartedAt && fnStartedAt >= 0,
+    `fragnomfra index start order start=${fnIdxStartAt} started=${fnStartedAt}`);
   const fnCacheFiles = require('node:fs').readdirSync(path.join(fragCacheDir, 'frag-index'))
     .filter((f) => f.endsWith('.idx'));
   assert(fnCacheFiles.length === 1,

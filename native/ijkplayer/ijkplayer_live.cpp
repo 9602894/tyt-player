@@ -110,6 +110,17 @@ static std::mutex g_proxyMtx; static std::string g_proxyUrl;
 // stream-relative for the relay, whose controller adds the base).
 static std::atomic<double> g_posSec{-1}, g_durSec{-1};
 static std::atomic<int> g_seekable{0};
+// Playback health published for the background fragment
+// indexer: it must never compete with foreground demux reads
+// before the first frame or while queues run low (user
+// 2027-01-01: openMs=0 but firstFrameMs=22559, index done in
+// the same instant as the first frame -- cold random header
+// reads starved playback for 22s).
+static std::atomic<int> g_firstFrameGen{-1};
+static std::atomic<long long> g_firstFrameAtUs{0};
+static std::atomic<int> g_healthGen{-1};
+static std::atomic<long long> g_healthVq{0}, g_healthAq{0};
+static std::atomic<bool> g_healthHasVideo{false}, g_healthEof{false};
 static std::mutex g_curMtx; static std::string g_curUrl, g_curProfile, g_cacheDir;
 static std::mutex g_mtx; static RECT g_rect{0,0,640,360};
 static napi_threadsafe_function g_tsfn=nullptr; static std::mutex g_tsfnMtx;
@@ -1239,6 +1250,64 @@ static bool saveFragCache(const std::string& cacheDir,const std::string& path,
   }
   return ok;
 }
+// Indexer yield gate. Returns false when the walk must abort
+// (superseded token, quit, or the user moved to another file).
+// Waits, in order: first frame of the current run of this
+// file, then a 3s grace so demux builds its stock, then
+// whenever the foreground queues run low (video <24 packets
+// ~1s, audio-only <45) until they refill. Paused or EOF
+// playback reads nothing, so no yield then. A splice seek
+// reopens the same path under a new gen: adopt it (curUrl
+// still this path) instead of aborting with nobody to restart.
+static bool fragIndexerYield(const std::string& key,long long token,
+                             const std::string& path,bool deferStart){
+  auto alive=[&]{
+    if(g_quit.load())return false;
+    { std::lock_guard<std::mutex>lk(g_fragIdx.m);
+      if(g_fragIdx.token!=token||g_fragIdx.key!=key)return false; }
+    std::lock_guard<std::mutex>lk(g_curMtx);
+    return g_curUrl==path;
+  };
+  if(deferStart){
+    out("frag index deferred until first frame + grace");
+    while(alive()){
+      int gen=g_gen.load();
+      if(g_firstFrameGen.load()==gen&&
+         av_gettime()-g_firstFrameAtUs.load()>=3000000)break;
+      Sleep(50);
+    }
+    if(!alive())return false;
+    char b[160];snprintf(b,sizeof b,
+      "frag index start afterFirstFrameMs=%lld",
+      (long long)((av_gettime()-g_firstFrameAtUs.load())/1000));out(b);
+    return true;
+  }
+  bool yielded=false;
+  while(alive()){
+    if(g_paused.load()||g_healthEof.load()||
+       g_healthGen.load()!=g_gen.load())break;
+    long long vq=g_healthVq.load(), aq=g_healthAq.load();
+    bool low=g_healthHasVideo.load()?vq<24:aq<45;
+    if(!low)break;
+    if(!yielded){ yielded=true;
+      char b[128];snprintf(b,sizeof b,
+        "frag index yield vq=%lld aq=%lld",vq,aq);out(b); }
+    Sleep(100);
+    // Refill hysteresis: resume only once stock is healthy,
+    // not the instant one packet lands.
+    while(alive()&&!g_paused.load()&&!g_healthEof.load()&&
+          g_healthGen.load()==g_gen.load()&&
+          (g_healthHasVideo.load()?g_healthVq.load()<48
+                                  :g_healthAq.load()<90))
+      Sleep(100);
+    break;
+  }
+  if(yielded&&alive()){
+    char b[128];snprintf(b,sizeof b,"frag index resume vq=%lld aq=%lld",
+      g_healthVq.load(),g_healthAq.load());out(b);
+  }
+  return alive();
+}
 static void startFragIndexer(const LocalAvioState& st){
   if(!st.fragNoMfra()||st.firstMoofOff<0||st.pathUtf8.empty())return;
   std::string key=fragIndexKey(st);
@@ -1261,7 +1330,14 @@ static void startFragIndexer(const LocalAvioState& st){
   auto scales=st.timescales;
   double intervalEst=st.fragIntervalSec;
   std::thread([key,token,startOff,path,cacheDir,size,mtime,scales,intervalEst]{
-    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_LOWEST);
+    // Never compete with startup: first frame + 3s grace
+    // before the first header read (see fragIndexerYield).
+    if(!fragIndexerYield(key,token,path,true)){
+      std::lock_guard<std::mutex>lk(g_fragIdx.m);
+      if(g_fragIdx.token==token)g_fragIdx.running=false;
+      return;
+    }
     auto t0=av_gettime();
     std::wstring wp=utf8ToWide(path);
     HANDLE h=CreateFileW(wp.c_str(),GENERIC_READ,
@@ -1272,6 +1348,10 @@ static void startFragIndexer(const LocalAvioState& st){
       if(g_fragIdx.token==token)g_fragIdx.running=false;
       return;
     }
+    // Background IO priority: foreground demux reads win the
+    // disk queue even between yield checks.
+    { FILE_IO_PRIORITY_HINT_INFO iphi; iphi.PriorityHint=IoPriorityHintLow;
+      SetFileInformationByHandle(h,FileIoPriorityHintInfo,&iphi,sizeof iphi); }
     auto readAt=[&](int64_t off,uint8_t* buf,int n)->bool{
       LARGE_INTEGER d; d.QuadPart=off;
       if(!SetFilePointerEx(h,d,nullptr,FILE_BEGIN))return false;
@@ -1284,6 +1364,9 @@ static void startFragIndexer(const LocalAvioState& st){
       { std::lock_guard<std::mutex>lk(g_fragIdx.m);
         if(g_fragIdx.token!=token||g_fragIdx.key!=key){aborted=true;break;} }
       if(g_quit.load()){aborted=true;break;}
+      // Yield the disk whenever foreground stock runs low.
+      if(boxes%4==0&&!fragIndexerYield(key,token,path,false)){
+        aborted=true;break; }
       uint8_t hdr[16];
       if(!readAt(off,hdr,16))break;
       uint32_t sz32=be32at(hdr); int hdrLen=8; int64_t boxSize=0;
@@ -2107,7 +2190,8 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
         if(renderFrame(it.fr,false) /* Present(0): DWM composites flip swapchain; vsync-blocking Present jittered 50fps m3u8 (log fps 7-24) */){
           frames++; lastRenderPts=pts;
           if(gated&&!isnan(diff)){rDiffMs+=(long long)(diff*1000);rDiffN++;}
-          if(!started.exchange(true)){
+          if(!started.exchange(true)&&gen==g_gen.load()&&!g_quit.load()){
+            g_firstFrameAtUs=av_gettime(); g_firstFrameGen=gen;
             char b[160];snprintf(b,sizeof b,"started %dx%d hwdec=%s audio=%d firstFrameMs=%lld",
               it.fr->width,it.fr->height,hw?"d3d11va":"software",ac?1:0,
               g_loadT0.load()?(long long)((av_gettime()-g_loadT0.load())/1000):-1LL);out(b);}
@@ -2172,10 +2256,15 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
              while(!gateOpen.load()&&gen==g_gen.load()&&!g_quit.load()&&av_gettime()-w0<5000000){
                if(g_paused.load()){ parkAudioIfPaused(); w0=av_gettime(); continue; }
                Sleep(5); }}
-            if(!wroteAudio&&apts>=0){
+            // Gen guard: a previous run's audio thread can wake
+            // from the gate wait after a new load and emit a
+            // stale first-audio (user log: duplicate first-audio
+            // 3-5ms after load, real one 5.4s later).
+            if(!wroteAudio&&apts>=0&&gen==g_gen.load()&&!g_quit.load()){
               char b[160];snprintf(b,sizeof b,"first-audio firstPts=%.3f firstAudioMs=%lld",apts,
                 g_loadT0.load()?(long long)((av_gettime()-g_loadT0.load())/1000):-1LL);out(b);
               if(vi<0&&!started.exchange(true)){
+                g_firstFrameAtUs=av_gettime(); g_firstFrameGen=gen;
                 char b2[128];snprintf(b2,sizeof b2,"started 0x0 hwdec=none audio=1 firstFrameMs=%lld",
                   g_loadT0.load()?(long long)((av_gettime()-g_loadT0.load())/1000):-1LL);out(b2);} }
             // Hold the decoded buffer while paused instead of
@@ -2215,6 +2304,11 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
         {double clk0=haveAudio?audclk.get():NAN;
          double pos0=lastRenderPts.load()>=0?lastRenderPts.load():(isnan(clk0)?-1:clk0);
          if(pos0>=0)g_posSec=pos0;}
+        // Publish queue stock for the fragment indexer yield gate.
+        if(gen==g_gen.load()){
+          g_healthVq=(long long)vq.size(); g_healthAq=(long long)aq.size();
+          g_healthHasVideo=vi>=0; g_healthGen=gen;
+        }
         if(now-lastPerf<=perfIntervalUs)continue;
         perfIntervalUs=2000000;
         double el=(now-lastPerf)/1e6;
@@ -2306,6 +2400,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       av_packet_unref(pkt);
     }
     av_packet_free(&pkt); vq.setEof(); aq.setEof();
+    if(gen==g_gen.load())g_healthEof=true; // indexer may finish freely now
     bool finite=durSec>0||isLocal; // local EOF never replays, even with unknown duration
     if(vth.joinable())vth.join();
     if(rth.joinable())rth.join();
@@ -2425,6 +2520,7 @@ static napi_value jsLoadImpl(napi_env env,napi_callback_info info){ nlog("jsLoad
   // not join the player (that held g_loadMtx for all playback and
   // stop queued behind it forever, leaving residual sound).
   g_muted=true; g_hidden=!keepVisible; int gen=++g_gen;
+  g_healthEof=false; g_healthVq=0; g_healthAq=0;
   std::thread([gen,url,seekSec]{ std::lock_guard<std::mutex>lk(g_loadMtx);
     auto stopT0=av_gettime(); stopPlayer(false);
     {char b[96];snprintf(b,sizeof b,"step stop-old done stopMs=%lld",(long long)((av_gettime()-stopT0)/1000));out(b);}
@@ -2499,6 +2595,7 @@ static napi_value jsSeek(napi_env env,napi_callback_info info){
     char b[128];snprintf(b,sizeof b,"seek target=%.3f rejected seekable=%d",sec,g_seekable.load());nlog(b);
     napi_get_boolean(env,false,&r); return r; }
   (void)prof; g_muted=true; g_hidden=false; g_paused=false; g_loadT0=av_gettime(); int gen=++g_gen;
+  g_healthEof=false; g_healthVq=0; g_healthAq=0;
   std::thread([gen,url,sec]{ std::lock_guard<std::mutex>lk(g_loadMtx);
     stopPlayer(false);
     if(gen!=g_gen.load()||g_quit.load())return;
