@@ -208,9 +208,10 @@ $mp4Fwd
       Write-Host "[ci-selftest] player.log perf=$logOk loadCallAt=${loadCallMs}ms bytes=$($logText.Length)"
       $logOk = $logOk -and ($loadCallMs -ge 0) -and ($loadCallMs -lt 10000)
     } else { Write-Host "[ci-selftest] player.log missing at $playerLog" }
-    # 自动播放上一次 (user 2027-01-01): relaunch with NO argv
-    # file; history from the first launch must auto-play the
-    # last video by itself (TYT_CI_AUTOPLAY short self-test).
+    # 恢复上一次待播 (user 2027-01-01 18:43): relaunch with NO
+    # argv file; the last video must restore PAUSED (not
+    # auto-play) and start only when play is pressed
+    # (TYT_CI_AUTOPLAY short self-test).
     $autoOk = $false
     if ($exitCode -eq 0) {
       $result2 = Join-Path $env:TEMP 'ci-autoplay-result.json'
@@ -223,10 +224,10 @@ $mp4Fwd
       $psi3.EnvironmentVariables['TYT_CI_RESULT'] = $result2
       $psi3.EnvironmentVariables['TYT_NULL_AUDIO'] = '1'
       $ap2 = [System.Diagnostics.Process]::Start($psi3)
-      if (-not $ap2.WaitForExit(90000)) { try { $ap2.Kill() } catch {}; Write-Host '[ci-selftest] autoplay timeout' }
+      if (-not $ap2.WaitForExit(90000)) { try { $ap2.Kill() } catch {}; Write-Host '[ci-selftest] restore timeout' }
       $json2 = if (Test-Path $result2) { Get-Content $result2 -Raw } else { '' }
-      Write-Host "[ci-selftest] autoplay exit=$($ap2.ExitCode) result=$json2"
-      $autoOk = [bool]($ap2.ExitCode -eq 0 -and ($json2 -match 'autoplay-last:ok'))
+      Write-Host "[ci-selftest] restore exit=$($ap2.ExitCode) result=$json2"
+      $autoOk = [bool]($ap2.ExitCode -eq 0 -and ($json2 -match 'restore-last:ok'))
       Start-Sleep -Seconds 2
       if (Get-Process -Name 'tyt-player' -ErrorAction SilentlyContinue) { $autoOk = $false }
     }

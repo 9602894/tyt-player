@@ -564,8 +564,8 @@ describe('product identity + single ijkplayer kernel', () => {
   });
 });
 
-describe('fullscreen UX + autoplay (user 2027-01-01)', () => {
-  it('fs cursor/bar, wheel volume, autoplay-last wiring', () => {
+describe('fullscreen UX + restore-last (user 2027-01-01)', () => {
+  it('fs cursor/transparent bar, wheel volume, restore-last paused wiring', () => {
     const app = read('src/renderer/App.tsx');
     const css = read('src/renderer/styles.css');
     const store = read('src/main/store.ts');
@@ -575,27 +575,36 @@ describe('fullscreen UX + autoplay (user 2027-01-01)', () => {
     expect(css).toContain('.app.fs-idle .stage');
     expect(css).not.toContain('.app.fs .stage { cursor: none; }');
     expect(css).toContain('.fs-bar');
-    // Translucent draggable fs progress bar + live marker.
+    // Transparent-background draggable fs progress bar +
+    // live marker (user 18:43 背景也要透明的): no slab at all.
     expect(app).toContain('className="fs-bar"');
+    expect(css).toContain('background: transparent;');
+    expect(css).not.toContain('background: rgba(28, 28, 36, .55)');
+    expect(css).toContain('text-shadow: 0 1px 4px');
     expect(app).toContain('fsBarSeekable(st.seekable, duration, st.live)');
     expect(app).toContain('pokeFsBar()');
     // Wheel volume on stage + fs bar (not playlist).
     expect(app).toContain('onWheel={onWheelVolume}');
     expect(app).toContain('wheelVolume(prefs.volume, e.deltaY)');
-    // Autoplay last: default on, argv wins, dead file toasts.
+    // Restore last PAUSED: default on, argv wins, dead file
+    // toasts, nothing plays until the play button is pressed.
     expect(store).toContain('autoplayLast: true');
     expect(store).toContain('raw.prefs?.autoplayLast !== false');
-    expect(app).toContain('autoplayCandidate(store.history || []');
-    // Empty expand result must not cancel autoplay (CI timeout
-    // autoplay-last): main sends nothing on no-arg launch and
+    expect(app).toContain('restoreLastCandidate(store.history || []');
+    // Empty expand result must not cancel the restore: main
+    // sends nothing on no-arg launch and
     // the renderer ignores empty open-paths.
     expect(main).toContain('pendingOpen = argv.length ? expandPaths(argv) : null');
     expect(app).toContain('queued.some((q) => q.paths?.length');
     expect(app).toContain('!r?.paths?.length && !r?.subscriptions?.length');
-    expect(app).toContain('打开程序自动播放上一次的视频');
+    expect(app).toContain('打开程序恢复上一次的视频');
+    expect(app).not.toContain('打开程序自动播放');
+    expect(app).toContain('className="pending-cover"');
+    expect(app).toContain('startAt: pend.position');
     // CI real-path steps exist.
     for (const step of ['wheel-volume-up', 'fs-bar-show', 'fs-wheel-volume',
-      'fs-bar-seek', 'fs-bar-exit', 'autoplay-last'])
+      'fs-bar-seek', 'fs-bar-exit', 'fs-bar-transparent',
+      'restore-pending', 'restore-noautoplay', 'restore-last'])
       expect(main, step).toContain(step);
     expect(ps1).toContain('TYT_CI_AUTOPLAY');
   });

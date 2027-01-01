@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { autoplayCandidate, fsBarSeekable, wheelVolume } from '../src/shared/playerUx';
+import { restoreLastCandidate, fsBarSeekable, wheelVolume } from '../src/shared/playerUx';
 import type { HistoryItem } from '../src/shared/history';
 
 const item = (path: string): HistoryItem =>
@@ -17,21 +17,21 @@ describe('wheel volume （滚轮改音量）', () => {
   });
 });
 
-describe('startup autoplay （自动播放上一次）', () => {
+describe('startup restore paused （恢复上一次待播）', () => {
   it('picks the most recent history entry when enabled', () => {
-    expect(autoplayCandidate([item('D:\\a.mp4'), item('D:\\b.mp4')], true, false)?.path)
+    expect(restoreLastCandidate([item('D:\\a.mp4'), item('D:\\b.mp4')], true, false)?.path)
       .toBe('D:\\a.mp4');
   });
-  it('argv/open-paths win over autoplay', () => {
-    expect(autoplayCandidate([item('D:\\a.mp4')], true, true)).toBeNull();
+  it('argv/open-paths win over restore', () => {
+    expect(restoreLastCandidate([item('D:\\a.mp4')], true, true)).toBeNull();
   });
-  it('setting off or empty history means no autoplay', () => {
-    expect(autoplayCandidate([item('D:\\a.mp4')], false, false)).toBeNull();
-    expect(autoplayCandidate([], true, false)).toBeNull();
-    expect(autoplayCandidate(undefined, true, false)).toBeNull();
+  it('setting off or empty history means no restore', () => {
+    expect(restoreLastCandidate([item('D:\\a.mp4')], false, false)).toBeNull();
+    expect(restoreLastCandidate([], true, false)).toBeNull();
+    expect(restoreLastCandidate(undefined, true, false)).toBeNull();
   });
   it('channel (network) entries are candidates too', () => {
-    expect(autoplayCandidate([item('https://x/live.m3u8')], true, false)?.path)
+    expect(restoreLastCandidate([item('https://x/live.m3u8')], true, false)?.path)
       .toBe('https://x/live.m3u8');
   });
 });

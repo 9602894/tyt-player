@@ -176,8 +176,8 @@ else {
     initProxy();
     // Only a real argv file counts as an explicit open. Sending
     // an empty expand result on every no-arg launch made the
-    // renderer mark open-paths as seen and cancel 自动播放上一次
-    // (CI 2027-01-01: timeout autoplay-last, panelItems=2).
+    // renderer mark open-paths as seen and cancel the startup
+    // restore （恢复上一次待播）.
     const argv = argvMedia(process.argv.slice(1));
     pendingOpen = argv.length ? expandPaths(argv) : null;
     createWindow();
@@ -432,26 +432,43 @@ async function runSelfTest(): Promise<void> {
   };
   try {
     await waitFor(`!!window.__tyt`, 15000, 'renderer-ready');
-    // 自动播放上一次 (user 2027-01-01): second launch with NO
-    // argv file must auto-play the last history entry (the CI
-    // sample played by the first launch) on its own.
+    // 恢复上一次待播 (user 2027-01-01 18:43): second launch
+    // with NO argv file must restore the last video PAUSED --
+    // not started, position frozen -- and only pressing play
+    // starts it, advancing from the remembered position.
     if (process.env.TYT_CI_AUTOPLAY) {
-      if (!(await js(`window.__tyt.autoplayLast()`)))
-        throw new Error('autoplayLast pref not default-on');
-      steps.push('autoplay-pref:ok');
+      if (!(await js(`window.__tyt.restoreLast()`)))
+        throw new Error('restoreLast pref not default-on');
+      steps.push('restore-pref:ok');
       await waitFor(`window.__tyt.history().length > 0`,
-        15000, 'autoplay-history-ready');
-      steps.push(`autoplay-history:${await js(
+        15000, 'restore-history-ready');
+      steps.push(`restore-history:${await js(
         `window.__tyt.history().slice(0, 3).map((h) =>
-          h.path.split(/[\\\\/]/).pop() + '@' + h.position.toFixed(1)
+          h.path.split(/[\\/]/).pop() + '@' + h.position.toFixed(1)
           + '/' + h.duration.toFixed(1)).join(',')`)}`);
+      await waitFor(`!!window.__tyt.pending() &&
+        window.__tyt.pending().path.includes('ci-sample') &&
+        !window.__tyt.state().started &&
+        !!document.querySelector('.pending-cover')`,
+        15000, 'restore-pending');
+      const pos0 = (await js(`window.__tyt.state().position`)) as number;
+      await new Promise((r) => setTimeout(r, 2500));
+      const pos1 = (await js(`window.__tyt.state().position`)) as number;
+      if (await js(`window.__tyt.state().started`))
+        throw new Error('restore auto-played without pressing play');
+      if (Math.abs(pos1 - pos0) > 0.05)
+        throw new Error(`restore position advanced ${pos0}->${pos1} unprompted`);
+      steps.push('restore-noautoplay:ok');
+      await js(`document.querySelector('.play-btn')?.click()`);
       await waitFor(`window.__tyt.state().started &&
-        window.__tyt.state().position > 0.2 &&
+        !window.__tyt.pending() &&
         window.__tyt.state().current.includes('ci-sample')`,
-        30000, 'autoplay-advance');
-      await waitFor(`window.__tyt.state().started &&
-        window.__tyt.state().current.includes('ci-sample')`,
-        30000, 'autoplay-last');
+        30000, 'restore-play-started');
+      const playPos0 = (await js(`window.__tyt.state().position`)) as number;
+      await waitFor(`window.__tyt.state().position > ${playPos0} + 0.2 ||
+        window.__tyt.state().ended`,
+        15000, 'restore-advance');
+      steps.push('restore-last:ok');
       result.ok = true;
       try { writeFileSync(out, JSON.stringify(result, null, 2)); } catch { /* ignore */ }
       controller.dispose();
@@ -781,7 +798,7 @@ async function runSelfTest(): Promise<void> {
         20000, 'live-channel-play');
     }
     // 全屏进度条+鼠标 (user 2027-01-01): entering fullscreen
-    // shows the translucent bottom progress bar and the cursor
+    // shows the transparent-background bottom progress bar
     // (not cursor:none); moving the mouse keeps it; clicking
     // the bar seeks; Esc exits fullscreen and the bar is gone.
     await js(`document.querySelector('.stage')?.dispatchEvent(
@@ -800,6 +817,18 @@ async function runSelfTest(): Promise<void> {
     if (!(await js(`!!document.querySelector('.fs-bar')`)))
       throw new Error('fs bar vanished on mouse move');
     steps.push('fs-bar-mousemove:ok');
+    // 背景也要透明的 (user 18:43): computed fs-bar background
+    // alpha must be (near) zero -- no frosted/black slab.
+    {
+      const bg = (await js(`getComputedStyle(
+        document.querySelector('.fs-bar')).backgroundColor`)) as string;
+      const m = String(bg).match(/rgba?\(([^)]+)\)/);
+      const alpha = m && m[1].split(',').length > 3
+        ? parseFloat(m[1].split(',')[3]) : 1;
+      if (!(alpha <= 0.05))
+        throw new Error(`fs-bar background not transparent: ${bg}`);
+      steps.push(`fs-bar-transparent:${bg}`);
+    }
     {
       const v0 = (await js(`window.__tyt.volume()`)) as number;
       await js(`document.querySelector('.stage')?.dispatchEvent(

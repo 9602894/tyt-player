@@ -114,22 +114,34 @@ input[type="text"]:focus, .modal input:focus {
    while the mouse moves / progress bar shows; hidden only
    after idle fade (.fs-idle), any move brings both back. */
 .app.fs-idle .stage, .app.fs-idle { cursor: none; }
-/* Fullscreen translucent progress bar: layout strip below the
-   stage (never an overlay -- native picture covers DOM), frosted
-   transparent material, draggable seek + times + volume %. */
+/* Fullscreen progress bar (user 2027-01-01 18:43: 进度条
+   那些要透明的，背景也要透明的): layout strip below the stage
+   (never an overlay -- native picture covers DOM) with a FULLY
+   transparent background -- no frosted slab, no black bar, the
+   picture shows through; only the seek line, time text and
+   buttons remain, text/buttons carry shadow for legibility. */
 .fs-bar {
   display: flex; align-items: center; gap: 12px;
   margin: 0 14px 14px; padding: 8px 16px;
-  background: rgba(28, 28, 36, .55); border-radius: 16px;
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
-  backdrop-filter: blur(26px) saturate(180%);
-  border: .5px solid var(--hairline-strong);
-  box-shadow: 0 16px 44px rgba(0, 0, 0, .50), inset 0 1px 0 rgba(255, 255, 255, .08);
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border: none;
+  box-shadow: none;
   animation: fs-bar-in .18s ease;
 }
 @keyframes fs-bar-in { from { opacity: 0; transform: translateY(8px); } }
-.fs-bar button { border-radius: 980px; padding: 6px 12px; }
-.fs-play { background: var(--accent); color: #fff; width: 44px; }
+.fs-bar button {
+  border-radius: 980px; padding: 6px 12px;
+  background: transparent; color: #fff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, .9), 0 0 12px rgba(0, 0, 0, .55);
+}
+.fs-bar button:hover:not(:disabled) { background: rgba(255, 255, 255, .16); }
+.fs-bar .time, .fs-bar .fs-vol, .fs-bar .fs-live {
+  color: #fff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, .9), 0 0 12px rgba(0, 0, 0, .55);
+}
+.fs-play { background: transparent; color: #fff; width: 44px; font-size: 17px; }
 .fs-seek { flex: 1; }
 .fs-live { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
   color: var(--text-2); font-size: 12px; }
@@ -185,6 +197,17 @@ input[type="text"]:focus, .modal input:focus {
 .error-box { color: #ff6961; padding: 24px; text-align: center; }
 .loading-name { max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); font-size: 13px; }
 .error-actions { display: flex; gap: 10px; }
+/* 待播 cover: last video restored paused on startup (name +
+   remembered position, big play button; nothing loaded yet). */
+.pending-cover {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 14px; padding: 24px;
+  text-align: center;
+  background: radial-gradient(ellipse at center, #1e1e28 0%, #0b0b0f 72%);
+}
+.pending-name { font-size: 22px; font-weight: 600; letter-spacing: -.3px;
+  max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pending-play { padding: 12px 44px; font-size: 16px; }
 
 /* Floating glass control bar (Apple TV / QuickTime): a rounded
    material slab floating over the black stage surround, not a

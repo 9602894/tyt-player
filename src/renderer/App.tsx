@@ -17,7 +17,7 @@ import { searchMedia, type SearchHit } from '../shared/search';
 import { PLAY_MODE_LABEL, cyclePlayMode, manualNext, nextOnEnded,
   sanitizePlayMode, type PlayMode } from '../shared/playMode';
 import { cueAt, parseSrt, type Cue } from '../shared/srt';
-import { FS_BAR_IDLE_MS, autoplayCandidate, fsBarSeekable, wheelVolume } from '../shared/playerUx';
+import { FS_BAR_IDLE_MS, fsBarSeekable, restoreLastCandidate, wheelVolume } from '../shared/playerUx';
 import { ASPECTS, SPEEDS, clampPos, formatTime, ratioOf } from '../shared/progress';
 import appIconUrl from './assets/icon.png';
 
@@ -119,6 +119,14 @@ export default function App() {
   // instead of the address everywhere (title/history/search).
   const [currentName, setCurrentName] = useState('');
   const currentNameRef = useRef('');
+  // 待播 (user 2027-01-01 18:43): on startup the last video is
+  // restored PAUSED -- name/cover + remembered position shown,
+  // nothing loaded, no picture/sound -- until the user presses
+  // play, which loads it at the remembered position.
+  const [pending, setPending] = useState<null |
+    { path: string; name: string; position: number; duration: number }>(null);
+  const pendingRef = useRef<typeof pending>(null);
+  pendingRef.current = pending;
   const [st, setSt] = useState<PState>(EMPTY_STATE);
   const [displayPos, setDisplayPos] = useState(0);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -248,17 +256,19 @@ export default function App() {
     }
   }, []);
 
-  const play = useCallback(async (path: string, opts?: { resume?: boolean; name?: string }) => {
+  const play = useCallback(async (path: string, opts?: { resume?: boolean; name?: string; startAt?: number }) => {
     const { history: hist, prefs: pf } = stateRef.current;
     if (stateRef.current.current && stateRef.current.current !== path) {
       recordHistory(stateRef.current.current, stateRef.current.st.position, stateRef.current.st.duration);
     }
     if (path !== prunedPlaying.current) prunedPlaying.current = '';
+    setPending(null); pendingRef.current = null;
     currentNameRef.current = opts?.name || '';
     setCurrentName(opts?.name || '');
     setCurrent(path); setSt({ ...EMPTY_STATE, url: path }); setDisplayPos(0);
     basePos.current = { pos: 0, at: Date.now() };
-    const resume = opts?.resume === false ? 0 : resumePosition(hist.find((h) => h.path === path));
+    const resume = opts?.startAt !== undefined ? Math.max(0, opts.startAt)
+      : opts?.resume === false ? 0 : resumePosition(hist.find((h) => h.path === path));
     if (resume > 0) { setDisplayPos(resume); basePos.current = { pos: resume, at: Date.now() }; }
     await loadSubtitleFor(path);
     await window.tyt.play(path, rectOf(), resume);
@@ -365,26 +375,44 @@ export default function App() {
       pl.filter((x) => !removed.has(itemPath(x)))));
     setHistory(r.history);
     if (cur && r.removedPaths.includes(cur)) prunedPlaying.current = cur;
+    if (pendingRef.current && r.removedPaths.includes(pendingRef.current.path)) {
+      setPending(null); pendingRef.current = null;
+      currentNameRef.current = ''; setCurrentName('');
+      setCurrent(''); setSt(EMPTY_STATE); setDisplayPos(0);
+    }
     setPruneMsg(pruneFeedback(r.removedPlaylist, r.removedHistory));
   }, [savePlaylists]);
 
   const stop = useCallback(() => {
-    recordHistory(stateRef.current.current, stateRef.current.st.position, stateRef.current.st.duration);
+    if (!pendingRef.current)
+      recordHistory(stateRef.current.current, stateRef.current.st.position, stateRef.current.st.duration);
+    setPending(null); pendingRef.current = null;
     void window.tyt.stop(); void window.tyt.subtitle('');
     currentNameRef.current = ''; setCurrentName('');
     setCurrent(''); setSt(EMPTY_STATE); setDisplayPos(0);
   }, [recordHistory]);
 
   const togglePause = useCallback(() => {
+    const pend = pendingRef.current;
+    if (pend) { void play(pend.path, { name: pend.name, startAt: pend.position }); return; }
     if (!stateRef.current.current) return;
     // Still opening: pause must not latch before first frame
     // (controller also ignores it); loading UI stays truthful.
     if (!stateRef.current.st.started) return;
     void window.tyt.pause(!stateRef.current.st.paused);
     setSt((s) => ({ ...s, paused: !s.paused }));
-  }, []);
+  }, [play]);
 
   const seekTo = useCallback(async (sec: number) => {
+    const pend = pendingRef.current;
+    if (pend) {
+      const target = clampPos(sec, pend.duration);
+      const next = { ...pend, position: target };
+      setPending(next); pendingRef.current = next;
+      setDisplayPos(target); basePos.current = { pos: target, at: Date.now() };
+      setSt((s) => ({ ...s, position: target }));
+      return;
+    }
     const dur = stateRef.current.st.duration;
     const target = clampPos(sec, dur);
     setDisplayPos(target); basePos.current = { pos: target, at: Date.now() };
@@ -440,13 +468,15 @@ export default function App() {
       storeLoaded.current = true;
       const queued = pendingOpen.current.splice(0);
       for (const q of queued) void handleExpand(q, true);
-      // 自动播放上一次 (user 2027-01-01): no explicit file was
-      // opened -> resume the most recent history entry (local
-      // file or live channel) at its remembered position.
-      // argv double-click always wins (queued non-empty). A
-      // dead local file just toasts once and lands on the
-      // empty state -- never blocks startup.
-      const cand = autoplayCandidate(store.history || [],
+      // 恢复上一次待播 (user 2027-01-01 18:43): no explicit
+      // file was opened -> restore the most recent history
+      // entry (local file or live channel) PAUSED at its
+      // remembered position; nothing loads or plays until the
+      // user presses play. argv double-click always wins
+      // (queued non-empty) and still plays directly. A dead
+      // local file just toasts once and lands on the empty
+      // state -- never blocks startup.
+      const cand = restoreLastCandidate(store.history || [],
         loadedPrefs.autoplayLast,
         queued.some((q) => q.paths?.length || q.subscriptions?.length));
       if (cand) {
@@ -454,7 +484,7 @@ export default function App() {
           // argv open-paths is sent on ready-to-show, which can
           // land AFTER getStore resolves: give it a grace window
           // so a double-clicked file always wins, never raced
-          // by autoplay starting the last video first.
+          // by the restore landing first.
           await new Promise((r) => window.setTimeout(r, 600));
           if (openPathsSeen.current || stateRef.current.current) return;
           if (!isNetworkUrl(cand.path)) {
@@ -462,7 +492,7 @@ export default function App() {
               { size: number } | null;
             if (!stat) {
               if (!stateRef.current.current)
-                showToast(`上次播放的视频已失效（已删除或移动），未自动播放：${cand.name || displayName(cand.path)}`, false);
+                showToast(`上次播放的视频已失效（已删除或移动），未恢复：${cand.name || displayName(cand.path)}`, false);
               return;
             }
           }
@@ -473,8 +503,20 @@ export default function App() {
             || migrated.playlists.find((l) => l.items.some(
               (x) => itemPath(x) === cand.path));
           if (owner) playingListId.current = owner.id;
-          void play(cand.path,
-            { name: cand.name !== displayName(cand.path) ? cand.name : '' });
+          const name = cand.name !== displayName(cand.path) ? cand.name : '';
+          const position = cand.duration > 0
+            ? clampPos(cand.position, cand.duration) : Math.max(0, cand.position);
+          currentNameRef.current = name; setCurrentName(name);
+          setCurrent(cand.path);
+          const pend = { path: cand.path, name, position,
+            duration: Math.max(0, cand.duration) };
+          setPending(pend); pendingRef.current = pend;
+          setSt({ ...EMPTY_STATE, url: cand.path, position,
+            duration: pend.duration, seekable: pend.duration > 0,
+            live: pend.duration <= 0 && isNetworkUrl(cand.path),
+            paused: true });
+          setDisplayPos(position);
+          basePos.current = { pos: position, at: Date.now() };
         })();
       }
     })();
@@ -487,7 +529,7 @@ export default function App() {
     const offOpen = window.tyt.onOpenPaths((result) => {
       const r = result as ExpandResult;
       // An empty expand result is not an explicit open; it must
-      // not cancel startup autoplay （自动播放上一次）.
+      // not cancel the startup restore （恢复上一次待播）.
       if (!r?.paths?.length && !r?.subscriptions?.length
         && !r?.errors?.length) return;
       openPathsSeen.current = true;
@@ -570,7 +612,8 @@ export default function App() {
       activeListId: () => stateRef.current.activeListId,
       playMode: () => sanitizePlayMode(stateRef.current.prefs.playMode),
       volume: () => stateRef.current.prefs.volume,
-      autoplayLast: () => stateRef.current.prefs.autoplayLast !== false,
+      restoreLast: () => stateRef.current.prefs.autoplayLast !== false,
+      pending: () => pendingRef.current,
       history: () => stateRef.current.history,
       fsBarVisible: () => fsBarVisible,
     };
@@ -948,7 +991,18 @@ export default function App() {
                 )}
               </div>
             )}
-            {playing && !st.started && !st.error && (
+            {playing && pending && (
+              <div className="pending-cover">
+                <AppIcon size={96} className="empty-icon" />
+                <div className="pending-name" title={remarkTooltip(current, remarks)}>{labelFor(current, currentName)}</div>
+                <div className="hint">{pending.duration > 0
+                  ? `上次播放到 ${formatTime(pending.position)} / ${formatTime(pending.duration)}，点播放从这里继续`
+                  : '上次播放的频道，点播放开始'}</div>
+                <button className="primary pending-play" title="播放 (空格)"
+                  onClick={(e) => { e.stopPropagation(); togglePause(); }}>▶ 播放</button>
+              </div>
+            )}
+            {playing && !pending && !st.started && !st.error && (
               <div className="loading">
                 <div>正在打开…{loadElapsed > 0 ? ' 已等待 ' + loadElapsed + ' 秒' : ''}</div>
                 <div className="loading-name" title={remarkTooltip(current, remarks)}>{labelFor(current, currentName)}</div>
@@ -1315,7 +1369,7 @@ export default function App() {
             <label className="setting-row">
               <input type="checkbox" checked={prefs.autoplayLast}
                 onChange={(e) => savePrefs({ autoplayLast: e.target.checked })} />
-              <span>打开程序自动播放上一次的视频（从记忆位置续播）</span>
+              <span>打开程序恢复上一次的视频（暂停待播，点播放从记忆位置续播）</span>
             </label>
             <h3 className="about-sub">快捷键一览</h3>
             <div className="shortcut-rows">

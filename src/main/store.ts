@@ -34,8 +34,9 @@ export function loadStore(): StoreData {
       remarks: sanitizeRemarks(raw.remarks),
       prefs: { ...DEFAULTS.prefs, ...(raw.prefs || {}),
         playMode: sanitizePlayMode(raw.prefs?.playMode),
-        // 自动播放上一次 defaults ON (user 2027-01-01); only an
-        // explicit false in the settings toggle turns it off.
+        // 恢复上一次待播 defaults ON (user 2027-01-01 18:43;
+        // key name kept from the autoplay era for compat);
+        // only an explicit false turns it off.
         autoplayLast: raw.prefs?.autoplayLast !== false } };
   } catch { cache = structuredClone(DEFAULTS); }
   return cache;
