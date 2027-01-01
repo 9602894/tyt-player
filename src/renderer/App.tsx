@@ -447,7 +447,8 @@ export default function App() {
       // dead local file just toasts once and lands on the
       // empty state -- never blocks startup.
       const cand = autoplayCandidate(store.history || [],
-        loadedPrefs.autoplayLast, queued.length > 0);
+        loadedPrefs.autoplayLast,
+        queued.some((q) => q.paths?.length || q.subscriptions?.length));
       if (cand) {
         void (async () => {
           // argv open-paths is sent on ready-to-show, which can
@@ -484,6 +485,11 @@ export default function App() {
       setDisplayPos(next.position);
     });
     const offOpen = window.tyt.onOpenPaths((result) => {
+      const r = result as ExpandResult;
+      // An empty expand result is not an explicit open; it must
+      // not cancel startup autoplay （自动播放上一次）.
+      if (!r?.paths?.length && !r?.subscriptions?.length
+        && !r?.errors?.length) return;
       openPathsSeen.current = true;
       if (!storeLoaded.current) { pendingOpen.current.push(result as ExpandResult); return; }
       void handleExpand(result as ExpandResult, true);
@@ -565,6 +571,7 @@ export default function App() {
       playMode: () => sanitizePlayMode(stateRef.current.prefs.playMode),
       volume: () => stateRef.current.prefs.volume,
       autoplayLast: () => stateRef.current.prefs.autoplayLast !== false,
+      history: () => stateRef.current.history,
       fsBarVisible: () => fsBarVisible,
     };
   }, [displayPos, fsBarVisible, playIndex, savePrefs, seekTo]);

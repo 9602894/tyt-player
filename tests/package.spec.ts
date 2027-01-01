@@ -586,7 +586,12 @@ describe('fullscreen UX + autoplay (user 2027-01-01)', () => {
     expect(store).toContain('autoplayLast: true');
     expect(store).toContain('raw.prefs?.autoplayLast !== false');
     expect(app).toContain('autoplayCandidate(store.history || []');
-    expect(app).toContain('queued.length > 0');
+    // Empty expand result must not cancel autoplay (CI timeout
+    // autoplay-last): main sends nothing on no-arg launch and
+    // the renderer ignores empty open-paths.
+    expect(main).toContain('pendingOpen = argv.length ? expandPaths(argv) : null');
+    expect(app).toContain('queued.some((q) => q.paths?.length');
+    expect(app).toContain('!r?.paths?.length && !r?.subscriptions?.length');
     expect(app).toContain('打开程序自动播放上一次的视频');
     // CI real-path steps exist.
     for (const step of ['wheel-volume-up', 'fs-bar-show', 'fs-wheel-volume',

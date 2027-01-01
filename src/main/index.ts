@@ -174,7 +174,12 @@ else {
     setSystemProxyResolver((u) => session.defaultSession.resolveProxy(u));
     setProxyLogger((m) => controller.logLine(m));
     initProxy();
-    pendingOpen = expandPaths(argvMedia(process.argv.slice(1)));
+    // Only a real argv file counts as an explicit open. Sending
+    // an empty expand result on every no-arg launch made the
+    // renderer mark open-paths as seen and cancel 自动播放上一次
+    // (CI 2027-01-01: timeout autoplay-last, panelItems=2).
+    const argv = argvMedia(process.argv.slice(1));
+    pendingOpen = argv.length ? expandPaths(argv) : null;
     createWindow();
   });
   app.on('window-all-closed', () => { controller.dispose(); app.quit(); });
@@ -434,6 +439,16 @@ async function runSelfTest(): Promise<void> {
       if (!(await js(`window.__tyt.autoplayLast()`)))
         throw new Error('autoplayLast pref not default-on');
       steps.push('autoplay-pref:ok');
+      await waitFor(`window.__tyt.history().length > 0`,
+        15000, 'autoplay-history-ready');
+      steps.push(`autoplay-history:${await js(
+        `window.__tyt.history().slice(0, 3).map((h) =>
+          h.path.split(/[\\\\/]/).pop() + '@' + h.position.toFixed(1)
+          + '/' + h.duration.toFixed(1)).join(',')`)}`);
+      await waitFor(`window.__tyt.state().started &&
+        window.__tyt.state().position > 0.2 &&
+        window.__tyt.state().current.includes('ci-sample')`,
+        30000, 'autoplay-advance');
       await waitFor(`window.__tyt.state().started &&
         window.__tyt.state().current.includes('ci-sample')`,
         30000, 'autoplay-last');
