@@ -1778,7 +1778,10 @@ static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOCon
   prefetchLocalOpen(st);
   if(st.fragNoMfra()){
     loadFragCache(st); // exact duration + seek map when present
-    if(seekSec>0.5&&resolveFragSeek(st,seekSec)&&st.spliceOff>0){
+    // seekSec is display time (0 at first fragment); tfdt is
+    // absolute, so resolve against seekSec+origin or every
+    // resume lands one origin early and drifts.
+    if(seekSec>0.5&&resolveFragSeek(st,seekSec+(st.firstFragSec>0?st.firstFragSec:0))&&st.spliceOff>0){
       // Splice target fragment is NOT in the prefetched head:
       // touch it synchronously (cap 8MB) so resume/seek first
       // frame does not fault the fragment in packet by packet
@@ -2107,21 +2110,24 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     int64_t startTb[2]={0,0}; double startOffset=0;
     if(vi>=0&&ic->streams[vi]->start_time!=AV_NOPTS_VALUE)startTb[0]=ic->streams[vi]->start_time;
     if(ai>=0&&ic->streams[ai]->start_time!=AV_NOPTS_VALUE)startTb[1]=ic->streams[ai]->start_time;
-    // Probe skipped on fragmented-no-mfra: stream start_time may
-    // be unset; the first fragment tfdt is the timeline origin
-    // (firstPts=1.067 in user logs), rebase by it so position
-    // starts at 0, not at the tfdt offset.
+    // Fragmented-no-mfra packet pts are absolute tfdt times on
+    // both the plain and splice presentations, so the timeline
+    // origin is the first fragment tfdt (firstPts=1.067 in user
+    // logs) -- always, whether find_stream_info ran or was
+    // skipped for 极速 and whether this open is a splice seek.
+    // CI 53135249087: probe skipped left start_time unset, the
+    // origin was synthesized from firstFragSec, then the old
+    // splice adjustment subtracted spliceBaseSec on top, so
+    // seek(57) displayed pos=114.5 (double-counted base).
+    // One origin, no splice adjustment: pos = absPts - origin.
     if(lavio.fragNoMfra()&&lavio.firstFragSec>=0){
-      if(vi>=0&&ic->streams[vi]->start_time==AV_NOPTS_VALUE)
-        startTb[0]=llround(lavio.firstFragSec/av_q2d(ic->streams[vi]->time_base));
-      if(ai>=0&&ic->streams[ai]->start_time==AV_NOPTS_VALUE)
-        startTb[1]=llround(lavio.firstFragSec/av_q2d(ic->streams[ai]->time_base));
-    }
-    // Splice seek: stream start_time is the target fragment's
-    // absolute tfdt time; rebasing by it would display the
-    // seek point as 0. Rebase only down to spliceBaseSec so
-    // position stays on the file timeline.
-    if(lavio.spliceOff>0&&lavio.spliceBaseSec>=0){
+      if(vi>=0)startTb[0]=llround(lavio.firstFragSec/av_q2d(ic->streams[vi]->time_base));
+      if(ai>=0)startTb[1]=llround(lavio.firstFragSec/av_q2d(ic->streams[ai]->time_base));
+    }else if(lavio.spliceOff>0&&lavio.spliceBaseSec>=0){
+      // No known origin (tfdt parse failed): stream start_time
+      // is the target fragment's absolute tfdt; rebasing by it
+      // would display the seek point as 0, so rebase only down
+      // to spliceBaseSec and keep absolute position.
       if(vi>=0)startTb[0]-=llround(lavio.spliceBaseSec/av_q2d(ic->streams[vi]->time_base));
       if(ai>=0)startTb[1]-=llround(lavio.spliceBaseSec/av_q2d(ic->streams[ai]->time_base));
     }
@@ -2199,7 +2205,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       if(lavio.spliceOff>0){
         char b[160];snprintf(b,sizeof b,"seek target=%.3f splice base=%.3f moofOff=%lld",
           seekSec,lavio.spliceBaseSec,(long long)lavio.spliceOff);out(b);
-        g_posSec=lavio.spliceBaseSec;
+        g_posSec=lavio.spliceBaseSec-(lavio.firstFragSec>0?lavio.firstFragSec:0);
       }else if(lavio.fragNoMfra()){
         // Splice resolve failed: avformat_seek_file would
         // silently clamp to fragment 1. Play from start and

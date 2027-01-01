@@ -212,7 +212,15 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('lavioPb->seekable=AVIO_SEEKABLE_NORMAL;');
     // Seek is splice-reopen, never avformat_seek_file (clamps
     // to fragment 1 silently in this mode).
-    expect(native).toContain('resolveFragSeek(st,seekSec)');
+    // Display time is 0 at the first fragment, tfdt absolute:
+    // resolve against seekSec+origin (CI 53135249087 seek(57)
+    // displayed pos=114.5 -- origin synthesized from
+    // firstFragSec, then spliceBaseSec subtracted on top).
+    // One origin for plain+splice, no splice adjustment.
+    expect(native).toContain('resolveFragSeek(st,seekSec+(st.firstFragSec>0?st.firstFragSec:0))');
+    expect(native).toContain('if(lavio.fragNoMfra()&&lavio.firstFragSec>=0){');
+    expect(native).toContain('}else if(lavio.spliceOff>0&&lavio.spliceBaseSec>=0){');
+    expect(native).toContain('g_posSec=lavio.spliceBaseSec-(lavio.firstFragSec>0?lavio.firstFragSec:0);');
     // Estimate-scan candidate validation: i points at "moof",
     // mfhd type is at i+8. The old i+8+4 compared version/
     // flags, rejected every candidate, and seek fell back to
