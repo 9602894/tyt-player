@@ -63,6 +63,7 @@ interface LibavAddon {
   pause?(paused: boolean): void; speed?(x: number): void;
   aspect?(mode: number): void; subtitle?(text: string): void;
   screenshot?(path: string): string;
+  prewarmIndex?(path: string, cacheDir: string): boolean;
   stop(): void; dispose(): void;
 }
 // 媒体信息 (self-improvement 19:14): parsed from the native
@@ -140,6 +141,56 @@ export class PlayerController {
     return { open: this.modalGate.isOpen, hidForModal: this.modalGate.hidForModal };
   }
   private warmToken: { cancelled: boolean } | null = null;
+  // Idle playlist fragment-index prewarm (极速): while nothing
+  // is playing (or paused/ended), build frag-index caches for
+  // playlist local files one at a time at native lowest
+  // priority, so clicking one later hits exact duration/seek
+  // immediately. Native indexer yields to startup/playback;
+  // queue advances on its done/skip log lines.
+  private prewarmQueue: string[] = [];
+  private prewarmActive = '';
+  private prewarmTimer: NodeJS.Timeout | null = null;
+  setPrewarmQueue(paths: string[]): void {
+    const seen = new Set<string>();
+    this.prewarmQueue = paths.filter((p) => {
+      if (!p || isNetworkUrl(p) || seen.has(p)) return false;
+      seen.add(p); return true;
+    }).slice(0, 50);
+    if (this.prewarmQueue.length)
+      this.L(`列表索引预热队列 ${this.prewarmQueue.length} 个本地文件（空闲时低优先级建缓存）`);
+    this.pumpPrewarm();
+  }
+  private pumpPrewarm(): void {
+    if (this.prewarmActive || !this.prewarmQueue.length) return;
+    // Only when idle: no url, paused, or ended. During playback
+    // the native yield gate protects the disk, but starting a
+    // new prewarm mid-playback is still needless contention.
+    if (this.url && this.started && !this.paused && !this.endedFlag) return;
+    if (!this.addon?.prewarmIndex) return; // kernel not loaded yet; prewarm() retries
+    const next = this.prewarmQueue.shift()!;
+    this.prewarmActive = next;
+    try { this.addon.prewarmIndex(next, userDataDir()); }
+    catch { this.prewarmActive = ''; this.pumpPrewarm(); return; }
+    // Safety: a wedged indexer must not stall the queue forever.
+    if (this.prewarmTimer) clearTimeout(this.prewarmTimer);
+    this.prewarmTimer = setTimeout(() => {
+      this.L('列表索引预热超时，跳过当前文件继续队列');
+      this.prewarmActive = ''; this.pumpPrewarm();
+    }, 15 * 60 * 1000);
+    if (typeof this.prewarmTimer.unref === 'function') this.prewarmTimer.unref();
+  }
+  private onPrewarmLine(line: string): void {
+    if (!this.prewarmActive) return;
+    if (line.startsWith('frag index done ') && line.includes('prewarm=1')
+        || line.startsWith('frag index prewarm skip')
+        || line.startsWith('frag index prewarm cache-hit')) {
+      this.L(`列表索引预热完成一个，剩余 ${this.prewarmQueue.length} 个`);
+      this.prewarmActive = '';
+      if (this.prewarmTimer) { clearTimeout(this.prewarmTimer); this.prewarmTimer = null; }
+      // Brief gap between files so idle prewarm never feels busy.
+      setTimeout(() => this.pumpPrewarm(), 1000).unref?.();
+    }
+  }
   private preloadState: 'idle'|'running'|'done' = 'idle';
   private preloadPromise: Promise<void> | null = null;
   private preloadResolve: (() => void) | null = null;
@@ -410,6 +461,7 @@ export class PlayerController {
     try {
       this.addon.init(hwnd, hidden, (line) => {
         this.L(line);
+        this.onPrewarmLine(line);
         if (line.startsWith('started ')) { this.started = true; this.endedFlag = false; this.errorMsg = ''; this.clearOpenWatchdog();
           this.audioOnly = line.startsWith('started 0x0');
           // Audio-only: hide native black picture so renderer cover shows.
@@ -422,7 +474,7 @@ export class PlayerController {
             else this.addon?.show();
           } catch { /* ignore */ }
           this.emit(); }
-        if (line.startsWith('ended ')) { this.endedFlag = true; this.started = false; this.paused = false; this.clearOpenWatchdog(); this.emit(); }
+        if (line.startsWith('ended ')) { this.endedFlag = true; this.started = false; this.paused = false; this.clearOpenWatchdog(); this.emit(); this.pumpPrewarm(); }
         if (line.startsWith('error-final ')) { this.errorMsg = line.slice('error-final '.length); this.started = false; this.clearOpenWatchdog();
           // Native picture popup sits ABOVE the renderer: hide it or
           // the error box (and its retry button) stays covered by a
@@ -494,6 +546,15 @@ export class PlayerController {
     if (!target) throw new Error('播放地址为空');
     if (/^file:\/\//i.test(target)) {
       try { target = decodeURIComponent(new URL(target).pathname).replace(/^\/(?=[a-zA-Z]:)/, ''); } catch { /* keep as-is */ }
+    }
+    if (this.prewarmActive && this.prewarmActive !== target) {
+      // Native indexer is single-current: playback of another
+      // file supersedes the prewarm walk (token abort, no done
+      // line). Requeue it for the next idle window instead of
+      // stalling the queue on the safety timeout.
+      this.prewarmQueue.unshift(this.prewarmActive);
+      this.prewarmActive = '';
+      if (this.prewarmTimer) { clearTimeout(this.prewarmTimer); this.prewarmTimer = null; }
     }
     this.win = win; this.rect = rect; this.url = target; this.started = false;
     this.nativePos = 0; this.tsTotalBytes = 0; this.paused = false; this.buffered = 0;
@@ -1205,6 +1266,7 @@ export class PlayerController {
     if (this.addon && this.url) return;
     this.ensure(win, true);
     this.L('预热完成（隐藏待命，程序内）');
+    this.pumpPrewarm();
   }
   park(): void {
     this.clearOpenWatchdog();
@@ -1216,6 +1278,7 @@ export class PlayerController {
     try { this.addon?.mute(true); this.addon?.stop(); } catch { /* ignore */ }
     this.url = ''; this.started = false; this.paused = false; this.buffered = 0; this.mediaInfo = null; this.seekState = { ...NO_SEEK }; this.emit();
     this.L('停播待命（线程已停、已静音清缓冲）');
+    this.pumpPrewarm();
   }
   setMuted(muted: boolean): void { try { this.addon?.mute(muted); } catch { /* ignore */ } }
   setVolume(v: number): void { try { this.addon?.volume?.(Math.max(0, Math.min(1, v))); } catch { /* ignore */ } }
@@ -1227,6 +1290,7 @@ export class PlayerController {
     if (!this.started) { this.L('暂停忽略（尚未开始播放，正在打开）'); return; }
     this.paused = paused;
     try { this.addon?.pause?.(paused); } catch { /* ignore */ }
+    if (paused) this.pumpPrewarm();
     this.L(paused ? '暂停' : '继续播放'); this.emit();
   }
   setSpeed(x: number): void { try { this.addon?.speed?.(x); } catch { /* ignore */ } this.L(`倍速 ${x}`); }

@@ -147,6 +147,22 @@ function createWindow(): void {
     // DLL worker has been running since process start, so by now
     // it is usually done and ensure() is just require+init.
     if (win) void controller.prewarm(win, { x: 0, y: 0, w: 640, h: 360 }).catch(() => undefined);
+    // Idle playlist index prewarm (极速): 8s after the window is
+    // up (never competing with startup/first click), queue local
+    // playlist+history files for fragment-index cache building.
+    // Native side skips non-fragmented/cached files cheaply and
+    // yields to playback; user sees no UI for this.
+    setTimeout(() => {
+      try {
+        const store = loadStore();
+        const paths: string[] = [];
+        for (const list of store.playlists)
+          for (const item of list.items)
+            paths.push(typeof item === 'string' ? item : item.path);
+        for (const h of store.history) paths.push(h.path);
+        controller.setPrewarmQueue(paths);
+      } catch { /* prewarm is best-effort */ }
+    }, 8000).unref?.();
     if (pendingOpen) { win?.webContents.send('app:openPaths', pendingOpen); pendingOpen = null; }
     void runSelfTest();
   });

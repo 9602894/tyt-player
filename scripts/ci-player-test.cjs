@@ -66,7 +66,7 @@ async function main() {
   assert(hwnd, 'CI_HWND missing');
   addon = require(addonPath);
   console.log(`[ci-player] addon keys=${Object.keys(addon).join(',')}`);
-  for (const fn of ['init', 'load', 'pause', 'speed', 'aspect', 'subtitle', 'seek', 'position', 'mute', 'volume', 'stop', 'dispose'])
+  for (const fn of ['init', 'load', 'pause', 'speed', 'aspect', 'subtitle', 'seek', 'position', 'mute', 'volume', 'stop', 'dispose', 'prewarmIndex'])
     assert(typeof addon[fn] === 'function', `export ${fn} missing`);
   addon.init(hwnd, false, onLine);
   addon.rect(0, 0, 800, 450);
@@ -266,8 +266,15 @@ async function main() {
   // First frame in time, indexer deferred, and its walk starts
   // only after the started line.
   const fnFirstMs = Number(/firstFrameMs=(\d+)/.exec(fnStarted || '')?.[1]);
-  assert(fnFirstMs >= 0 && fnFirstMs < 5000,
+  assert(fnFirstMs >= 0 && fnFirstMs < 3000,
     `fragnomfra firstFrameMs=${fnFirstMs} (index starved startup) ${fnStarted}`);
+  // 极速 timing breakdown: one line naming every segment
+  // (stopOld/prefetch/openStartAt/find/codecs/firstVPkt/
+  // firstAPkt/aPktsBeforeV/firstVFrame/firstRenderTry).
+  const fnTiming = lines.slice(mark).find((l) => l.startsWith('step timing '));
+  assert(fnTiming && /stopOld=\d+/.test(fnTiming) && /firstVPkt=\d+/.test(fnTiming)
+    && /aPktsBeforeV=\d+/.test(fnTiming) && /firstVFrame=\d+/.test(fnTiming),
+    'fragnomfra timing breakdown missing: ' + fnTiming);
   assert(lines.slice(mark).some((l) => l.startsWith('frag index deferred')),
     'fragnomfra indexer not deferred until first frame');
   const fnOpen = lines.slice(mark).find((l) => l.startsWith('step open ext='));
@@ -316,6 +323,29 @@ async function main() {
   const fnDur2 = Number(/duration=([\d.]+)/.exec(fnSeekinfo2 || '')?.[1]);
   assert(fnDur2 > 55 && fnDur2 < 65, `fragnomfra cached duration=${fnDur2} ${fnSeekinfo2}`);
   console.log(`[ci-player] fragnomfra cache PASS ${fnCache} duration=${fnDur2}`);
+
+  // --- idle playlist prewarm: build index cache before click ---
+  // Fresh cache dir, prewarm while stopped, then the click-open
+  // must hit the cache with exact duration and fast first frame.
+  addon.stop();
+  await sleep(600);
+  const prewarmDir = path.join(require('node:os').tmpdir(), 'tyt-frag-prewarm-ci');
+  require('node:fs').rmSync(prewarmDir, { recursive: true, force: true });
+  mark = lines.length;
+  assert(addon.prewarmIndex(files.fragnomfra, prewarmDir) === true,
+    'prewarmIndex rejected');
+  const pwDone = await waitFor((l) => l.startsWith('frag index done ') && l.includes('prewarm=1'),
+    30000, 'prewarm index done', mark);
+  assert(/cache=1/.test(pwDone), 'prewarm index not cached: ' + pwDone);
+  mark = lines.length;
+  addon.load(files.fragnomfra, 'ijkplayer', 0, '', false, prewarmDir);
+  const pwStarted = await waitFor((l) => l.startsWith('started '), 20000, 'prewarm reopen started', mark);
+  const pwFirstMs = Number(/firstFrameMs=(\d+)/.exec(pwStarted || '')?.[1]);
+  assert(pwFirstMs >= 0 && pwFirstMs < 3000,
+    `prewarm reopen firstFrameMs=${pwFirstMs} ${pwStarted}`);
+  assert(lines.slice(mark).some((l) => l.startsWith('frag index cache hit')),
+    'prewarm cache did not hit on open');
+  console.log(`[ci-player] prewarm PASS firstFrameMs=${pwFirstMs} ${pwDone}`);
 
   // --- nonexistent file: fast error-final, never hangs in open ---
   mark = lines.length;

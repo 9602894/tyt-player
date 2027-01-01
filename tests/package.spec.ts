@@ -63,7 +63,11 @@ describe('product identity + single ijkplayer kernel', () => {
     const native = read('native/ijkplayer/ijkplayer_live.cpp');
     // Local files always probe; direct file-like VOD probes when the
     // header has no duration; relay/live keep the fast skip.
-    expect(native).toContain('bool needInfo=!streamsOk||isLocal||(fileLikeVod&&headerDurSec()<=0)');
+    // 极速: header-complete local files skip the probe (it
+    // re-reads analyzeduration before threads start); the
+    // headerOk gate keeps duration/seekable truthful.
+    expect(native).toContain('bool headerOk=streamsOk&&extraOk(vi)&&extraOk(ai)&&');
+    expect(native).toContain('(isLocal&&!headerOk)');
     expect(native).toContain('bool fileLikeVod=!isRelay&&ic->pb&&ic->pb->seekable');
     // Duration falls back to track-table stream duration, and local
     // files with a real duration report seekable.
@@ -166,7 +170,10 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('av_dict_set(&opt,"ignore_chapters","1",0);');
     // Prefetch is bounded, never the whole file.
     expect(native).toContain('192*1024*1024');
-    expect(native).toContain('const int64_t kHead=4*1024*1024;');
+    expect(native).toContain('int64_t kHead=4*1024*1024;');
+    // Head touch extends to the first fragment end (cap 16MB)
+    // so fragment 1 never faults cold mid-startup.
+    expect(native).toContain('std::min<int64_t>(st.firstFragEnd,16*1024*1024)');
   });
   it('fragmented mp4 mfra index stops moof scan (user 16:47 file B 3724 seeks)', () => {
     const native = read('native/ijkplayer/ijkplayer_live.cpp');
@@ -249,6 +256,21 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(ps1).toContain('CI_FRAGNOMFRA');
     expect(ci).toContain('fragnomfra seekCount=');
     expect(ci).toContain('frag index cache hit');
+    // 极速 startup (2027-01-01 firstFrameMs=7362, aq~135 top,
+    // vq=0, first-audio 5.3s): timing breakdown line, audio
+    // gate cap 700ms (was 5s), startup demux ignores audio
+    // backpressure, first/splice fragment true touch prefetch,
+    // indexer yields through seek-reopen startup, idle
+    // playlist prewarm builds the cache before the click.
+    expect(native).toContain('step timing stopOld=');
+    expect(native).toContain('aPktsBeforeV=');
+    expect(native).toContain('av_gettime()-w0<700000');
+    expect(native).not.toContain('av_gettime()-w0<5000000');
+    expect(native).toContain('frag index yield startup-in-flight');
+    expect(native).toContain('jsPrewarmIndex');
+    expect(native).toContain('frag index prewarm start (idle, lowest priority)');
+    expect(ci).toContain('prewarm PASS firstFrameMs=');
+    expect(ci).toContain('fnFirstMs < 3000');
   });
   it('保活 button after every 清空, main-process prune + persist', () => {
     const app = read('src/renderer/App.tsx');
