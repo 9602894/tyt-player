@@ -563,3 +563,35 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(ps1).toContain('ci-live.m3u');
   });
 });
+
+describe('fullscreen UX + autoplay (user 2027-01-01)', () => {
+  it('fs cursor/bar, wheel volume, autoplay-last wiring', () => {
+    const app = read('src/renderer/App.tsx');
+    const css = read('src/renderer/styles.css');
+    const store = read('src/main/store.ts');
+    const main = read('src/main/index.ts');
+    const ps1 = read('scripts/ci-selftest.ps1');
+    // Cursor hidden only after idle fade, never unconditionally.
+    expect(css).toContain('.app.fs-idle .stage');
+    expect(css).not.toContain('.app.fs .stage { cursor: none; }');
+    expect(css).toContain('.fs-bar');
+    // Translucent draggable fs progress bar + live marker.
+    expect(app).toContain('className="fs-bar"');
+    expect(app).toContain('fsBarSeekable(st.seekable, duration, st.live)');
+    expect(app).toContain('pokeFsBar()');
+    // Wheel volume on stage + fs bar (not playlist).
+    expect(app).toContain('onWheel={onWheelVolume}');
+    expect(app).toContain('wheelVolume(prefs.volume, e.deltaY)');
+    // Autoplay last: default on, argv wins, dead file toasts.
+    expect(store).toContain('autoplayLast: true');
+    expect(store).toContain('raw.prefs?.autoplayLast !== false');
+    expect(app).toContain('autoplayCandidate(store.history || []');
+    expect(app).toContain('queued.length > 0');
+    expect(app).toContain('打开程序自动播放上一次的视频');
+    // CI real-path steps exist.
+    for (const step of ['wheel-volume-up', 'fs-bar-show', 'fs-wheel-volume',
+      'fs-bar-seek', 'fs-bar-exit', 'autoplay-last'])
+      expect(main, step).toContain(step);
+    expect(ps1).toContain('TYT_CI_AUTOPLAY');
+  });
+});

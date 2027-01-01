@@ -427,6 +427,22 @@ async function runSelfTest(): Promise<void> {
   };
   try {
     await waitFor(`!!window.__tyt`, 15000, 'renderer-ready');
+    // 自动播放上一次 (user 2027-01-01): second launch with NO
+    // argv file must auto-play the last history entry (the CI
+    // sample played by the first launch) on its own.
+    if (process.env.TYT_CI_AUTOPLAY) {
+      if (!(await js(`window.__tyt.autoplayLast()`)))
+        throw new Error('autoplayLast pref not default-on');
+      steps.push('autoplay-pref:ok');
+      await waitFor(`window.__tyt.state().started &&
+        window.__tyt.state().current.includes('ci-sample')`,
+        30000, 'autoplay-last');
+      result.ok = true;
+      try { writeFileSync(out, JSON.stringify(result, null, 2)); } catch { /* ignore */ }
+      controller.dispose();
+      app.exit(0);
+      return;
+    }
     const title = await js(`document.title`);
     if (!String(title).includes('tyt万能播放器')) throw new Error(`title=${title}`);
     steps.push('title:ok');
@@ -450,6 +466,19 @@ async function runSelfTest(): Promise<void> {
     if (!(s2 - s1 > 2.6)) throw new Error(`speed2x advance=${(s2 - s1).toFixed(2)}`);
     steps.push('speed:ok');
     await js(`window.__tyt.setSpeed(1)`);
+    // 滚轮改音量 (user 2027-01-01): wheel up over the stage
+    // raises volume, wheel down lowers it (windowed here;
+    // fullscreen shares the same handler, asserted below).
+    {
+      const v0 = (await js(`window.__tyt.volume()`)) as number;
+      await js(`document.querySelector('.stage')?.dispatchEvent(
+        new WheelEvent('wheel', { bubbles: true, deltaY: -100 }))`);
+      await waitFor(`window.__tyt.volume() > ${v0}`, 10000, 'wheel-volume-up');
+      const v1 = (await js(`window.__tyt.volume()`)) as number;
+      await js(`document.querySelector('.stage')?.dispatchEvent(
+        new WheelEvent('wheel', { bubbles: true, deltaY: 100 }))`);
+      await waitFor(`window.__tyt.volume() < ${v1}`, 10000, 'wheel-volume-down');
+    }
     // Modal vs native picture (user 2026-12-30 15:53): while
     // playing, opening 打开网址 must hide the native picture
     // popup (it sits above the renderer and covered dialogs),
@@ -736,6 +765,48 @@ async function runSelfTest(): Promise<void> {
         window.__tyt.state().current.includes('ci-sample.mkv')`,
         20000, 'live-channel-play');
     }
+    // 全屏进度条+鼠标 (user 2027-01-01): entering fullscreen
+    // shows the translucent bottom progress bar and the cursor
+    // (not cursor:none); moving the mouse keeps it; clicking
+    // the bar seeks; Esc exits fullscreen and the bar is gone.
+    await js(`document.querySelector('.stage')?.dispatchEvent(
+      new MouseEvent('mousemove', { bubbles: true }))`);
+    await waitFor(`!!document.querySelector('.controls')`, 10000, 'fs-controls-poke');
+    await js(`[...document.querySelectorAll('button')]
+      .find((b) => (b.title || '').startsWith('全屏'))?.click()`);
+    await waitFor(`!!document.querySelector('.app.fs .fs-bar') &&
+      window.__tyt.fsBarVisible() &&
+      getComputedStyle(document.querySelector('.stage')).cursor !== 'none'`,
+      15000, 'fs-bar-show');
+    await js(`document.querySelector('.stage')?.dispatchEvent(
+      new MouseEvent('mousemove', { bubbles: true,
+        clientX: 200, clientY: 200 }))`);
+    await new Promise((r) => setTimeout(r, 600));
+    if (!(await js(`!!document.querySelector('.fs-bar')`)))
+      throw new Error('fs bar vanished on mouse move');
+    steps.push('fs-bar-mousemove:ok');
+    {
+      const v0 = (await js(`window.__tyt.volume()`)) as number;
+      await js(`document.querySelector('.stage')?.dispatchEvent(
+        new WheelEvent('wheel', { bubbles: true, deltaY: -100 }))`);
+      await waitFor(`window.__tyt.volume() > ${v0} &&
+        document.querySelector('.fs-vol')?.textContent.includes('%')`,
+        10000, 'fs-wheel-volume');
+    }
+    await js(`(() => { const el = document.querySelector('.fs-seek');
+      const r = el.getBoundingClientRect();
+      el.dispatchEvent(new PointerEvent('pointerdown',
+        { bubbles: true, clientX: r.left + r.width * 0.7,
+          clientY: r.top + r.height / 2 }));
+      window.dispatchEvent(new PointerEvent('pointerup',
+        { bubbles: true, clientX: r.left + r.width * 0.7,
+          clientY: r.top + r.height / 2 })); })()`);
+    await waitFor(`window.__tyt.state().position > 8 &&
+      window.__tyt.state().position < 13.5`, 20000, 'fs-bar-seek');
+    await js(`window.dispatchEvent(new KeyboardEvent('keydown',
+      { key: 'Escape', bubbles: true }))`);
+    await waitFor(`!document.querySelector('.app.fs') &&
+      !document.querySelector('.fs-bar')`, 15000, 'fs-bar-exit');
     // Screenshot with controls forced visible: pause (controls stay
     // shown while paused) + mousemove poke. capturePage cannot see
     // the native owned-popup picture (that area is black), so the

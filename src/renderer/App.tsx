@@ -17,6 +17,7 @@ import { searchMedia, type SearchHit } from '../shared/search';
 import { PLAY_MODE_LABEL, cyclePlayMode, manualNext, nextOnEnded,
   sanitizePlayMode, type PlayMode } from '../shared/playMode';
 import { cueAt, parseSrt, type Cue } from '../shared/srt';
+import { FS_BAR_IDLE_MS, autoplayCandidate, fsBarSeekable, wheelVolume } from '../shared/playerUx';
 import { ASPECTS, SPEEDS, clampPos, formatTime, ratioOf } from '../shared/progress';
 import appIconUrl from './assets/icon.png';
 
@@ -26,7 +27,7 @@ interface PState { started: boolean; ended: boolean; error: string; url: string;
   position: number; duration: number; seekable: boolean; live: boolean; buffered: number; paused: boolean;
   info?: MediaInfo | null }
 interface Prefs { volume: number; muted: boolean; speed: number; aspect: number; subtitleOn: boolean;
-  playlistOpen: boolean; playMode: PlayMode }
+  playlistOpen: boolean; playMode: PlayMode; autoplayLast: boolean }
 const EMPTY_STATE: PState = { started: false, ended: false, error: '', url: '', position: 0,
   duration: 0, seekable: false, live: false, buffered: 0, paused: false, info: null };
 // App icon (user 2026-12-30 20:28: 换一个好看的图标。不要绿色。
@@ -112,7 +113,7 @@ export default function App() {
   const [listEdit, setListEdit] = useState<null | { mode: 'create' | 'rename'; id?: string }>(null);
   const [listNameText, setListNameText] = useState('');
   const [history, setHistory] = useState<HistoryItem[]>([]);
-  const [prefs, setPrefs] = useState<Prefs>({ volume: 0.8, muted: false, speed: 1, aspect: 0, subtitleOn: true, playlistOpen: true, playMode: 'order' });
+  const [prefs, setPrefs] = useState<Prefs>({ volume: 0.8, muted: false, speed: 1, aspect: 0, subtitleOn: true, playlistOpen: true, playMode: 'order', autoplayLast: true });
   const [current, setCurrent] = useState<string>('');
   // Channel name when playing from a subscription list: shown
   // instead of the address everywhere (title/history/search).
@@ -123,6 +124,15 @@ export default function App() {
   const [controlsVisible, setControlsVisible] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
   const [restoreVisible, setRestoreVisible] = useState(false);
+  // Fullscreen progress bar + cursor (user 2027-01-01): moving
+  // the mouse in fullscreen shows a translucent bottom progress
+  // bar (draggable) and the cursor; both fade after idle so
+  // they never block watching. The bar is a layout strip below
+  // the stage (stage shrinks), never an overlay -- the native
+  // picture popup sits above renderer DOM and would cover it.
+  const [fsBarVisible, setFsBarVisible] = useState(false);
+  const fsBarTimer = useRef<number | null>(null);
+  const seekDragRef = useRef<number | null>(null);
   const [panelTab, setPanelTab] = useState<'list' | 'history'>('list');
   const [urlOpen, setUrlOpen] = useState(false);
   const [urlText, setUrlText] = useState('');
@@ -381,12 +391,22 @@ export default function App() {
     await window.tyt.seek(target);
   }, []);
 
+  const pokeFsBar = useCallback(() => {
+    setFsBarVisible(true);
+    if (fsBarTimer.current) window.clearTimeout(fsBarTimer.current);
+    fsBarTimer.current = window.setTimeout(() => {
+      // Stay while paused or mid-seek-drag; fade only when the
+      // mouse has been still during playback.
+      if (!stateRef.current.st.paused && seekDragRef.current === null) setFsBarVisible(false);
+    }, FS_BAR_IDLE_MS);
+  }, []);
   const setFullscreenUi = useCallback((on: boolean) => {
     if (on) { setSearchQuery(''); setSearchDebounced(''); setSearchFocused(false); }
     setFullscreen(on); setRestoreVisible(false);
+    if (on) pokeFsBar(); else setFsBarVisible(false);
     void window.tyt.setFullscreen(on);
     window.setTimeout(reportRect, 80);
-  }, [reportRect]);
+  }, [pokeFsBar, reportRect]);
 
   // ---- init: store, state events, open-paths, fullscreen sync ----
   // Open-paths (argv double-click) can arrive before getStore
@@ -396,6 +416,7 @@ export default function App() {
   // Queue open-paths until the store is in, then flush merged.
   const storeLoaded = useRef(false);
   const pendingOpen = useRef<ExpandResult[]>([]);
+  const openPathsSeen = useRef(false);
   useEffect(() => {
     void (async () => {
       const store = await window.tyt.getStore() as { history: HistoryItem[]; playlist: string[];
@@ -405,19 +426,56 @@ export default function App() {
       setHistory(store.history || []); setPlaylists(migrated.playlists);
       setActiveListId(activeId); playingListId.current = activeId;
       setRemarks(store.remarks || {});
-      if (store.prefs) { setPrefs({ ...store.prefs,
-          playMode: sanitizePlayMode(store.prefs.playMode) });
+      const loadedPrefs = store.prefs ? { ...store.prefs,
+          playMode: sanitizePlayMode(store.prefs.playMode),
+          autoplayLast: store.prefs.autoplayLast !== false }
+        : stateRef.current.prefs;
+      if (store.prefs) { setPrefs(loadedPrefs);
         prevVolume.current = store.prefs.volume || 0.8; }
       stateRef.current = { ...stateRef.current, history: store.history || [],
         playlists: migrated.playlists, activeListId: activeId,
         playlist: migrated.playlists.find((l) => l.id === activeId)?.items || [],
         remarks: store.remarks || {},
-        prefs: store.prefs ? { ...store.prefs,
-          playMode: sanitizePlayMode(store.prefs.playMode) }
-          : stateRef.current.prefs };
+        prefs: loadedPrefs };
       storeLoaded.current = true;
-      for (const queued of pendingOpen.current.splice(0))
-        void handleExpand(queued, true);
+      const queued = pendingOpen.current.splice(0);
+      for (const q of queued) void handleExpand(q, true);
+      // 自动播放上一次 (user 2027-01-01): no explicit file was
+      // opened -> resume the most recent history entry (local
+      // file or live channel) at its remembered position.
+      // argv double-click always wins (queued non-empty). A
+      // dead local file just toasts once and lands on the
+      // empty state -- never blocks startup.
+      const cand = autoplayCandidate(store.history || [],
+        loadedPrefs.autoplayLast, queued.length > 0);
+      if (cand) {
+        void (async () => {
+          // argv open-paths is sent on ready-to-show, which can
+          // land AFTER getStore resolves: give it a grace window
+          // so a double-clicked file always wins, never raced
+          // by autoplay starting the last video first.
+          await new Promise((r) => window.setTimeout(r, 600));
+          if (openPathsSeen.current || stateRef.current.current) return;
+          if (!isNetworkUrl(cand.path)) {
+            const stat = await window.tyt.statFile(cand.path) as
+              { size: number } | null;
+            if (!stat) {
+              if (!stateRef.current.current)
+                showToast(`上次播放的视频已失效（已删除或移动），未自动播放：${cand.name || displayName(cand.path)}`, false);
+              return;
+            }
+          }
+          if (openPathsSeen.current || stateRef.current.current) return; // user opened something meanwhile
+          const owner = migrated.playlists.find((l) => l.items.some(
+            (x) => itemPath(x) === cand.path
+              && itemChannelName(x) === (cand.name !== displayName(cand.path) ? cand.name : '')))
+            || migrated.playlists.find((l) => l.items.some(
+              (x) => itemPath(x) === cand.path));
+          if (owner) playingListId.current = owner.id;
+          void play(cand.path,
+            { name: cand.name !== displayName(cand.path) ? cand.name : '' });
+        })();
+      }
     })();
     const offState = window.tyt.onState((s) => {
       const next = s as PState;
@@ -426,10 +484,11 @@ export default function App() {
       setDisplayPos(next.position);
     });
     const offOpen = window.tyt.onOpenPaths((result) => {
+      openPathsSeen.current = true;
       if (!storeLoaded.current) { pendingOpen.current.push(result as ExpandResult); return; }
       void handleExpand(result as ExpandResult, true);
     });
-    const offFs = window.tyt.onFullscreen((on) => { setFullscreen(!!on); window.setTimeout(reportRect, 80); });
+    const offFs = window.tyt.onFullscreen((on) => { setFullscreen(!!on); if (on) pokeFsBar(); else setFsBarVisible(false); window.setTimeout(reportRect, 80); });
     return () => { offState(); offOpen(); offFs(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -490,7 +549,7 @@ export default function App() {
     ro.observe(el);
     return () => ro.disconnect();
   }, [reportRect]);
-  useEffect(() => { window.setTimeout(reportRect, 60); }, [controlsVisible, fullscreen, restoreVisible, prefs.playlistOpen, reportRect]);
+  useEffect(() => { window.setTimeout(reportRect, 60); }, [controlsVisible, fullscreen, restoreVisible, fsBarVisible, prefs.playlistOpen, reportRect]);
 
   // CI hooks (real host path self-test)
   useEffect(() => {
@@ -504,8 +563,11 @@ export default function App() {
       playlists: () => stateRef.current.playlists,
       activeListId: () => stateRef.current.activeListId,
       playMode: () => sanitizePlayMode(stateRef.current.prefs.playMode),
+      volume: () => stateRef.current.prefs.volume,
+      autoplayLast: () => stateRef.current.prefs.autoplayLast !== false,
+      fsBarVisible: () => fsBarVisible,
     };
-  }, [displayPos, playIndex, savePrefs, seekTo]);
+  }, [displayPos, fsBarVisible, playIndex, savePrefs, seekTo]);
 
   const pokeControls = useCallback(() => {
     setControlsVisible(true);
@@ -517,6 +579,7 @@ export default function App() {
 
   const onStageMouseMove = (e: React.MouseEvent) => {
     if (fullscreen) {
+      pokeFsBar();
       const nearCorner = e.clientX > window.innerWidth - 180 && e.clientY > window.innerHeight - 90;
       if (nearCorner) {
         setRestoreVisible(true);
@@ -563,6 +626,18 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [displayPos, fullscreen, prefs.volume, togglePause, seekTo, setFullscreenUi, takeScreenshot]);
 
+  // 滚轮改音量 (user 2027-01-01): wheel over the picture in
+  // BOTH windowed and fullscreen. Only the stage / fullscreen
+  // bar carry this handler, so wheeling over the playlist
+  // still scrolls the list. Feedback: controls (windowed) or
+  // the fullscreen bar poke visible with the volume % shown.
+  const onWheelVolume = (e: React.WheelEvent) => {
+    if (!stateRef.current.current) return;
+    const next = wheelVolume(prefs.volume, e.deltaY);
+    if (next === prefs.volume) return;
+    changeVolume(next);
+    if (fullscreen) pokeFsBar(); else pokeControls();
+  };
   const changeVolume = (v: number) => {
     if (v > 0) prevVolume.current = v;
     savePrefs({ volume: v, muted: v === 0 });
@@ -734,6 +809,7 @@ export default function App() {
   };
 
   const onSeekPointer = (e: React.PointerEvent<HTMLDivElement>) => {
+    seekDragRef.current = 0;
     if (!st.seekable || !(duration > 0)) return;
     const el = e.currentTarget; const r = el.getBoundingClientRect();
     const ratioAt = (x: number) => Math.max(0, Math.min(1, (x - r.left) / r.width));
@@ -741,13 +817,13 @@ export default function App() {
     const move = (ev: PointerEvent) => setSeekDrag(ratioAt(ev.clientX) * duration);
     const up = (ev: PointerEvent) => {
       window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up);
-      const target = ratioAt(ev.clientX) * duration; setSeekDrag(null); void seekTo(target);
+      const target = ratioAt(ev.clientX) * duration; setSeekDrag(null); seekDragRef.current = null; void seekTo(target);
     };
     window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
   };
 
   return (
-    <div className={`app${fullscreen ? ' fs' : ''}`}
+    <div className={`app${fullscreen ? ' fs' : ''}${fullscreen && !fsBarVisible && !restoreVisible ? ' fs-idle' : ''}`}
       onDragOver={(e) => { e.preventDefault();
         if (e.dataTransfer.types.includes('Files')) setDragOver(true); }}
       onDragLeave={() => setDragOver(false)} onDrop={onDrop}>
@@ -835,8 +911,8 @@ export default function App() {
             onMouseMove={onStageMouseMove}
             onDoubleClick={() => setFullscreenUi(!fullscreen)}
             onClick={() => { if (playing && !fullscreen) togglePause(); }}
-            onWheel={(e) => { if (playing) changeVolume(Math.max(0, Math.min(1, prefs.volume + (e.deltaY < 0 ? 0.05 : -0.05)))); }}
-            style={fullscreen && restoreVisible ? { marginBottom: 44 } : undefined}>
+            onWheel={onWheelVolume}
+            style={fullscreen && restoreVisible && !fsBarVisible ? { marginBottom: 44 } : undefined}>
             {!playing && (
               <div className="empty">
                 <AppIcon size={96} className="empty-icon" />
@@ -892,8 +968,31 @@ export default function App() {
               <button className="link" onClick={() => setToast(null)}>关闭</button>
             </div>
           )}
-          {fullscreen && restoreVisible && (
+          {fullscreen && restoreVisible && !fsBarVisible && (
             <button className="restore" onClick={() => setFullscreenUi(false)}>⛶ 退出全屏</button>
+          )}
+          {fullscreen && fsBarVisible && (
+            <div className="fs-bar" onMouseMove={pokeFsBar} onWheel={onWheelVolume}>
+              <button className="fs-play" title="播放/暂停 (空格)" onClick={togglePause}>
+                {st.paused || !st.started ? '▶' : '⏸'}</button>
+              <span className="time">{formatTime(seekDrag ?? displayPos)}</span>
+              {fsBarSeekable(st.seekable, duration, st.live) ? (
+                <div className="seek fs-seek" onPointerDown={(e) => {
+                    pokeFsBar(); onSeekPointer(e); }}>
+                  <div className="seek-buffered" style={{ width: `${bufferedRatio * 100}%` }} />
+                  <div className="seek-played" style={{ width: `${ratio * 100}%` }} />
+                  <div className="seek-thumb" style={{ left: `${ratio * 100}%` }} />
+                </div>
+              ) : (
+                <div className="seek fs-seek disabled">
+                  <span className="fs-live">{st.live ? '直播' : '不可拖动'}</span>
+                </div>
+              )}
+              <span className="time">{duration > 0 ? formatTime(duration) : (st.live ? '直播' : '--:--')}</span>
+              <span className="fs-vol" title="滚轮调整音量">
+                {prefs.muted || prefs.volume === 0 ? '🔇' : '🔊'} {Math.round((prefs.muted ? 0 : prefs.volume) * 100)}%</span>
+              <button title="退出全屏 (Esc)" onClick={() => setFullscreenUi(false)}>⛶</button>
+            </div>
           )}
           {showControls && (
             <div className="controls" onMouseMove={pokeControls}>
@@ -924,6 +1023,7 @@ export default function App() {
                 <button title={prefs.muted ? '恢复声音' : '静音'} onClick={toggleMute}>{prefs.muted || prefs.volume === 0 ? '🔇' : '🔊'}</button>
                 <input className="volume" type="range" min={0} max={1} step={0.01}
                   value={prefs.muted ? 0 : prefs.volume} onChange={(e) => changeVolume(Number(e.target.value))} />
+                <span className="vol-pct">{Math.round((prefs.muted ? 0 : prefs.volume) * 100)}%</span>
                 <select title="倍速" value={prefs.speed} onChange={(e) => {
                   const x = Number(e.target.value); savePrefs({ speed: x }); void window.tyt.speed(x);
                 }}>{SPEEDS.map((x) => <option key={x} value={x}>{x}x</option>)}</select>
@@ -1204,11 +1304,17 @@ export default function App() {
             <p>截图：播放中点「📷 截图」或按 Ctrl+S，当前画面按视频原始分辨率存为 PNG 到图片/tyt-player，文件名带片名（备注优先）和时间；外挂字幕正在显示时会一并截入。</p>
             <p>直播订阅源：打开/添加/拖入 m3u 或 txt 直播订阅文件（或在打开网址里粘贴 m3u/txt 订阅链接），会自动新建一个以文件原名命名的列表，保留分组，只显示频道名称，点击频道名播放；同名列表再次导入会更新内容。本地 m3u8 若是单条直播流直接播放，若是频道清单按订阅导入。</p>
             <p>搜索：顶栏搜索框按备注名/文件名/频道名/分组找所有列表与历史里的视频和频道，点击直接播放。播放模式：控制栏切换顺序/列表循环/单曲循环/随机。播放列表条目可拖拽排序，右键可看媒体信息、显示所在目录（打开文件夹并选中视频）。</p>
+            <h3 className="about-sub">设置</h3>
+            <label className="setting-row">
+              <input type="checkbox" checked={prefs.autoplayLast}
+                onChange={(e) => savePrefs({ autoplayLast: e.target.checked })} />
+              <span>打开程序自动播放上一次的视频（从记忆位置续播）</span>
+            </label>
             <h3 className="about-sub">快捷键一览</h3>
             <div className="shortcut-rows">
               {([
                 ['空格', '播放 / 暂停'], ['← / →', '快退 / 快进 10 秒'],
-                ['↑ / ↓', '音量增 / 减'], ['滚轮（画面上）', '音量'],
+                ['↑ / ↓', '音量增 / 减'], ['滚轮（画面上）', '音量（全屏同样可用）'],
                 ['F 或双击画面', '全屏 / 退出全屏'], ['Esc', '退出全屏 / 关闭弹窗与搜索'],
                 ['M', '静音 / 恢复声音'], ['Ctrl+S', '截图'],
                 ['搜索框内 ↑↓ + 回车', '选择并播放搜索结果'],

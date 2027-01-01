@@ -110,7 +110,36 @@ input[type="text"]:focus, .modal input:focus {
 .stage-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; background: #000; }
 .stage { flex: 1; position: relative; background: #000; min-height: 0; overflow: hidden; }
 .stage.drag { outline: 2px dashed var(--accent); outline-offset: -10px; border-radius: 4px; }
-.app.fs .stage { cursor: none; }
+/* Fullscreen cursor (user 2027-01-01 全屏鼠标要显示): visible
+   while the mouse moves / progress bar shows; hidden only
+   after idle fade (.fs-idle), any move brings both back. */
+.app.fs-idle .stage, .app.fs-idle { cursor: none; }
+/* Fullscreen translucent progress bar: layout strip below the
+   stage (never an overlay -- native picture covers DOM), frosted
+   transparent material, draggable seek + times + volume %. */
+.fs-bar {
+  display: flex; align-items: center; gap: 12px;
+  margin: 0 14px 14px; padding: 8px 16px;
+  background: rgba(28, 28, 36, .55); border-radius: 16px;
+  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(26px) saturate(180%);
+  border: .5px solid var(--hairline-strong);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, .50), inset 0 1px 0 rgba(255, 255, 255, .08);
+  animation: fs-bar-in .18s ease;
+}
+@keyframes fs-bar-in { from { opacity: 0; transform: translateY(8px); } }
+.fs-bar button { border-radius: 980px; padding: 6px 12px; }
+.fs-play { background: var(--accent); color: #fff; width: 44px; }
+.fs-seek { flex: 1; }
+.fs-live { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  color: var(--text-2); font-size: 12px; }
+.fs-vol { color: var(--text-2); font-size: 13px; white-space: nowrap;
+  font-variant-numeric: tabular-nums; }
+.vol-pct { color: var(--text-2); font-size: 12px; min-width: 36px;
+  font-variant-numeric: tabular-nums; }
+.setting-row { display: flex; align-items: center; gap: 10px;
+  padding: 8px 0; cursor: pointer; font-size: 13px; }
+.setting-row input { width: 16px; height: 16px; accent-color: var(--accent); }
 .restore {
   position: fixed; right: 14px; bottom: 6px; z-index: 50; height: 32px;
   border-radius: 980px; background: var(--mat-bar);
