@@ -294,7 +294,18 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('ensureHwDevice()');
     expect(ci).toContain('fragaudiofirst PASS firstFrameMs=');
     expect(ci).toContain('afGateMs <= 750');
+    expect(ci).toContain('afPkts >= 20');
     expect(ps1).toContain('CI_FRAGAUDIOFIRST');
+    // CI 53284632383: setpts+frag_duration sample muxed
+    // interleaved on CI ffmpeg (aPktsBeforeV=0) though local
+    // ffmpeg 9.1 gave 44 audio-first. Sample is box-spliced
+    // (audio fragment ahead, tfdt shifted) with a generation
+    // self-check; never go back to muxer interleaving luck.
+    const splice = read('scripts/make-audiofirst-sample.cjs');
+    expect(ps1).toContain('make-audiofirst-sample.cjs');
+    expect(ps1).not.toContain("setpts=PTS+4/TB");
+    expect(splice).toContain('first moof not audio-first');
+    expect(splice).toContain('audioSamplesFirst=');
     expect(native).toContain('frag index yield startup-in-flight');
     expect(native).toContain('jsPrewarmIndex');
     expect(native).toContain('frag index prewarm start (idle, lowest priority)');

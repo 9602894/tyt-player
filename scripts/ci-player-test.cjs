@@ -360,7 +360,8 @@ async function main() {
   // User 2027-01-02 resume splice: aPktsBeforeV=188 (a whole 4s
   // audio fragment queued before the first video packet),
   // firstFrameMs=25473. Sample shape: first moof is audio-only
-  // (video setpts +4s, frag_duration 4s), so demux queues dozens
+  // (~4s AAC spliced ahead by box surgery, see
+  // make-audiofirst-sample.cjs), so demux queues dozens
   // of audio packets before the first video packet. First frame
   // must still land fast and the audio gate wait must stay
   // within its total 700ms cap.
