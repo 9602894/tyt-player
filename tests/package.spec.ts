@@ -94,6 +94,14 @@ describe('product identity + single ijkplayer kernel', () => {
     // relay seek may keep the picture (keepVisible).
     expect(native).toContain('g_hidden=!keepVisible');
     expect(native).toContain('SWP_HIDEWINDOW');
+    // Stale async HIDE race (user 2027-01-02 19:18 sound, no
+    // picture): placement must be evaluated on the owner thread
+    // at execution time, never SWP_ASYNCWINDOWPOS with the
+    // hide/show flag captured at call time.
+    expect(native).not.toContain('SWP_ASYNCWINDOWPOS');
+    expect(native).toContain('WM_TYT_PLACE');
+    expect(native).toContain('PostMessageW(g_hwnd,WM_TYT_PLACE,0,0)');
+    expect(native).toContain('if(m==WM_TYT_PLACE){placeWindowImpl();return 0;}');
     expect(ctl).toContain('this.ensure(win, true)');
     expect(ctl).toContain('armOpenWatchdog');
     expect(ctl).toContain('localFileError(st)');

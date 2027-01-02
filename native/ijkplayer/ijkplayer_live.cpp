@@ -143,7 +143,10 @@ static void out(const std::string&s){ nlog(s.c_str());
   auto* sp=new std::string(s);
   if(napi_call_threadsafe_function(fn,sp,napi_tsfn_nonblocking)!=napi_ok)delete sp;
 }
+static void placeWindowImpl();
+static const UINT WM_TYT_PLACE=WM_APP+0x54;
 static LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
+  if(m==WM_TYT_PLACE){placeWindowImpl();return 0;}
   if(m==WM_SHOWWINDOW){char b[96];snprintf(b,sizeof b,"WM_SHOWWINDOW show=%d status=%lld",(int)w,(long long)l);nlog(b);}
   if(m==WM_NCHITTEST) return HTTRANSPARENT;
   if(m==WM_ERASEBKGND) return 1;
@@ -155,7 +158,22 @@ static LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
 // user sees black). Owned popup stays above owner; HTTRANSPARENT
 // keeps clicks passing to the UI underneath.
 static void drawSubtitle();
-static void placeWindow(bool sync=false){
+// Window placement runs ONLY on the window-owner thread (Electron
+// main): sync callers are already there, async callers (render /
+// perf threads) post WM_TYT_PLACE and the owner evaluates the
+// CURRENT g_hidden/rect when the message is processed. The old
+// async SetWindowPos captured the hide/show flag at call time:
+// the render thread queued an async HIDE at the prebuffer gate
+// (g_hidden still true, JS started callback not yet delivered),
+// JS then showed the picture synchronously, and the stale queued
+// HIDE landed after it -- sound with no picture until the perf
+// watchdog re-showed ~0.5s later, on every open (user log
+// 2027-01-02 19:18: started, perf vis=0 hidden=0, "window hidden
+// while playing, re-show"). Evaluating state at execution time
+// makes every ordering end at the current intent: modal hide,
+// audio-only hide and load hide all still win, started show is
+// never undone by a stale request.
+static void placeWindowImpl(){
   if(!g_hwnd||!IsWindow(g_hwnd))return;
   RECT rr;{std::lock_guard<std::mutex>lk(g_mtx);rr=g_rect;}
   POINT pt={rr.left,rr.top};
@@ -168,13 +186,17 @@ static void placeWindow(bool sync=false){
   // still track so show-on-started lands correctly.
   if(g_hidden.load()){
     SetWindowPos(g_hwnd,HWND_TOP,pt.x,pt.y,rr.right>0?rr.right:640,rr.bottom>0?rr.bottom:360,
-      SWP_NOACTIVATE|SWP_HIDEWINDOW|(sync?0:SWP_ASYNCWINDOWPOS));
+      SWP_NOACTIVATE|SWP_HIDEWINDOW);
     drawSubtitle(); return;
   }
-  if(sync)ShowWindow(g_hwnd,SW_SHOWNOACTIVATE);
+  ShowWindow(g_hwnd,SW_SHOWNOACTIVATE);
   SetWindowPos(g_hwnd,HWND_TOP,pt.x,pt.y,rr.right>0?rr.right:640,rr.bottom>0?rr.bottom:360,
-    SWP_NOACTIVATE|SWP_SHOWWINDOW|(sync?0:SWP_ASYNCWINDOWPOS));
+    SWP_NOACTIVATE|SWP_SHOWWINDOW);
   drawSubtitle();
+}
+static void placeWindow(bool sync=false){
+  if(sync){placeWindowImpl();return;}
+  if(g_hwnd&&IsWindow(g_hwnd))PostMessageW(g_hwnd,WM_TYT_PLACE,0,0);
 }
 
 // ---- Subtitle overlay: layered owned popup above the picture

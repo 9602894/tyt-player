@@ -24,6 +24,14 @@ const lines = [];
 const waiters = [];
 function onLine(line) {
   console.log(`[ci-player] cb ${line}`);
+  // Mimic PlayerController's started handling: picture hidden
+  // until started, shown synchronously on started (audio-only
+  // stays hidden). Without this the harness never shows the
+  // window and cannot catch the stale-async-hide race (user
+  // 2027-01-02: sound, no picture, watchdog re-show).
+  if (addon && line.startsWith('started ')) {
+    try { if (line.startsWith('started 0x0')) addon.hide(); else addon.show(); } catch { /* ignore */ }
+  }
   lines.push(line);
   const idx = lines.length - 1;
   for (let i = waiters.length - 1; i >= 0; i--) {
@@ -102,6 +110,13 @@ async function main() {
   assert(perf.pos < 6, `mp4 position should start near 0, pos=${perf.pos}`);
   assert(perf.fps >= 10, `mp4 fps=${perf.fps}`);
   console.log(`[ci-player] mp4 advance PASS frames=${perf.frames} pos=${perf.pos} fps=${perf.fps} drops=${perf.drops} hwdec-logged`);
+  // Picture must actually be visible after started, without the
+  // perf watchdog having to re-show it (stale async HIDE race:
+  // sound, no picture, vis=0 hidden=0 until re-show).
+  perf = await waitPerf((p) => p.vis === 1 && p.hidden === 0, 10000, 'mp4 picture visible');
+  assert(!lines.slice(mark).some((l) => l.includes('window hidden while playing')),
+    'watchdog re-show fired after started (stale hide race)');
+  console.log(`[ci-player] mp4 visible PASS vis=${perf.vis} hidden=${perf.hidden}`);
 
   // --- pause freezes ---
   // Baseline must be a perf line emitted AFTER pause() returned
@@ -449,6 +464,9 @@ async function main() {
   const f2 = (lastPerf() || {}).frames || 0;
   assert(f2 - f1 <= 3, `frames advanced after stop ${f1}->${f2}`);
   console.log(`[ci-player] stop PASS frames=${f1}->${f2}`);
+  // Whole run: the picture must never need the watchdog re-show.
+  assert(!lines.some((l) => l.includes('window hidden while playing')),
+    'watchdog re-show fired during run (stale hide race)');
   addon.dispose();
   console.log('[ci-player] ALL PASS');
 }
