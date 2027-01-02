@@ -755,11 +755,14 @@ struct LocalAvioState{
   // proof 121 real seeks either way) and max_index_size does
   // not stop the walk (1551 seeks at cap 4096 and at 0). What
   // stops the scan is presenting the AVIO as non-seekable
-  // during open (local proof: 2 seeks, 0 real, first frame
-  // from fragment 1) -- VLC's own mp4 demuxer likewise parses
-  // fragments lazily instead of indexing the whole file up
-  // front; mpv via lavf has the same scan we had. Restoring
-  // seekable afterwards is NOT enough: avformat_seek_file
+  // for the whole playback (local proof: 2 seeks, 0 real,
+  // first frame from fragment 1; restoring seekable after
+  // open re-arms the scan at the first root switch inside
+  // av_read_frame -- user 2027-01-02 19:29 readBlockMs=
+  // 15072, avioJumps=2414, see openLocalAvio) -- VLC's own
+  // mp4 demuxer likewise parses fragments lazily instead
+  // of indexing the whole file up front; mpv via lavf has
+  // the same scan we had. avformat_seek_file
   // then silently clamps to fragment 1 (returns 0, lands at
   // pts 0 -- local proof), and avio_seek+avformat_flush does
   // not reset mov fragment state either. So seek on this
@@ -1959,11 +1962,32 @@ static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOCon
   if(!buf){closeLocalAvio(st);return false;}
   AVIOContext* pb=avio_alloc_context(buf,kAvioBuf,0,&st,localAvioRead,nullptr,localAvioSeek);
   if(!pb){av_free(buf);closeLocalAvio(st);return false;}
-  // Fragmented-no-mfra: present non-seekable during open +
-  // find_stream_info so mov does not scan every moof (36s
-  // cold on the user file); restored in ijkPlayerRun after
-  // find_stream_info. Seek on this shape is splice-reopen,
-  // never avformat_seek_file (silently clamps to fragment 1).
+  // Fragmented-no-mfra: present non-seekable for the WHOLE
+  // playback, not just open + find_stream_info. Restoring
+  // seekable after open (the old code) re-armed the scan:
+  // when the first video sample lives in a later moof than
+  // the audio samples already queued (separate moof per
+  // track / audio segment first), mov_read_packet must
+  // switch root, and on a seekable input mov_read_default
+  // then parses every remaining top-level moof to complete
+  // the fragment index before returning that packet --
+  // user 2027-01-02 19:29: aPktsBeforeV=188, then one
+  // av_read_frame blocked readBlockMs=15072 with
+  // avioJumps=2414 across 3.1GB (hot cache the same scan
+  // costs 98ms, avioJumps=3150). Local proof (ctypes
+  // libavformat, separate_moof audio-first sample, splice
+  // onto an audio moof): seekable restored -> 272 reads /
+  // 31 jumps to EOF before the first video packet;
+  // seekable kept 0 -> 11 reads / 1 jump, first video
+  // after the 173 queued audio packets, and 8768 packets
+  // to EOF with 1 jump total (fragments parsed lazily,
+  // sequentially, like a stream). Seek on this shape is
+  // splice-reopen, never avformat_seek_file (silently
+  // clamps to fragment 1), and the UI seekable flag comes
+  // from isLocal+duration, so nothing needs the flag back.
+  // The AVIO seek callback itself still works for sample
+  // offsets inside the current fragment; seekable is the
+  // demuxer's licence to scan, not our ability to seek.
   pb->seekable=st.fragNoMfra()?0:AVIO_SEEKABLE_NORMAL;
   *outPb=pb; return true;
 }
@@ -2226,11 +2250,16 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
     // normal playback reads (demux loop uses the same ic).
     ictx.deadlineUs=0;
     if(lavioPb&&lavio.fragNoMfra()){
-      // Open+probe done without the moof scan; restore the
-      // seekable flag for honesty (seek itself is splice
-      // reopen, see LocalAvioState) and build the fragment
-      // index in the background for exact duration/seeks.
-      lavioPb->seekable=AVIO_SEEKABLE_NORMAL;
+      // Open+probe done without the moof scan. Do NOT restore
+      // lavioPb->seekable here: on a seekable input the first
+      // root switch inside av_read_frame scans every remaining
+      // moof to complete the fragment index (user 2027-01-02
+      // 19:29 readBlockMs=15072, avioJumps=2414; local proof
+      // in openLocalAvio). Non-seekable presentation for the
+      // whole playback keeps fragment parsing lazy and
+      // sequential; seek is splice-reopen. Build our own
+      // fragment index in the background for exact
+      // duration/seeks instead.
       startFragIndexer(lavio);
     }
     if(vi<0&&ai<0){closeIc();out("error no audio/video stream");Sleep(300);retries++;continue;}

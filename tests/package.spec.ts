@@ -213,11 +213,17 @@ describe('product identity + single ijkplayer kernel', () => {
     const ci = read('scripts/ci-player-test.cjs');
     const ps1 = read('scripts/ci-selftest.ps1');
     const ctl = read('src/main/player/PlayerController.ts');
-    // Non-seekable during open+probe stops the moof scan
-    // (use_mfra_for / max_index_size proven ineffective
-    // without mfra); seekable restored after find_stream_info.
+    // Non-seekable for the WHOLE frag-no-mfra playback stops
+    // the moof scan (use_mfra_for / max_index_size proven
+    // ineffective without mfra). Restoring seekable after
+    // open re-armed it: first root switch inside
+    // av_read_frame scanned every remaining moof (user
+    // 2027-01-02 19:29 readBlockMs=15072 avioJumps=2414;
+    // local separate_moof proof 31 jumps to EOF restored
+    // vs 1 jump kept non-seekable). Never restore it.
     expect(native).toContain('pb->seekable=st.fragNoMfra()?0:AVIO_SEEKABLE_NORMAL;');
-    expect(native).toContain('lavioPb->seekable=AVIO_SEEKABLE_NORMAL;');
+    expect(native).not.toContain('lavioPb->seekable=AVIO_SEEKABLE_NORMAL;');
+    expect(native).toContain('Do NOT restore');
     // Seek is splice-reopen, never avformat_seek_file (clamps
     // to fragment 1 silently in this mode).
     // Display time is 0 at the first fragment, tfdt absolute:
@@ -383,6 +389,16 @@ describe('product identity + single ijkplayer kernel', () => {
     // really taken + pos consistent instead.
     expect(ci).toContain('afSpliceOff > 0 && afSpliceBase > 0 && afSpliceBase < 9');
     expect(ci).not.toContain('afSpliceBase > 7');
+    // Separate-moof-per-track sample (audio moof first) is the
+    // shape that actually triggers the root-switch scan; the
+    // single-moof audiofirst sample never does (video sample
+    // already indexed). Assert jump count, not just time:
+    // CI disk is hot, the scan would be fast there.
+    expect(ps1).toContain('separate_moof');
+    expect(ps1).toContain('CI_FRAGSEPMOOF');
+    expect(ci).toContain("addon.load(files.fragsepmoof, 'ijkplayer', 8, '')");
+    expect(ci).toContain('smJumps <= 8');
+    expect(ci).toContain('fragsepmoof PASS firstFrameMs=');
     expect(native).toContain('frag index yield startup-in-flight');
     expect(native).toContain('jsPrewarmIndex');
     expect(native).toContain('frag index prewarm start (idle, lowest priority)');

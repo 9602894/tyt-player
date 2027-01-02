@@ -64,6 +64,21 @@ $fragnomfra = Join-Path $env:TEMP 'ci-sample-frag-nomfra.mp4'
 # trafs in one moof, audio segment first).
 $fragaudiofirst = Join-Path $env:TEMP 'ci-sample-frag-audiofirst.mp4'
 $fragAudioAv = Join-Path $env:TEMP 'ci-sample-frag-audiofirst-av.mp4'
+# Fragmented MP4 with a separate moof/mdat per track, audio
+# stream first so each fragment's audio moof precedes its
+# video moof, no mfra, 60s of 4s fragments: user 2027-01-02
+# 19:29 shape. Splice-resume onto an audio moof queues the
+# whole audio segment before the first video sample exists
+# in the demuxer index; the first root switch inside
+# av_read_frame then scanned every remaining moof on a
+# seekable input (readBlockMs=15072, avioJumps=2414 across
+# 3.1GB cold; 98ms/avioJumps=3150 hot). Keeping the AVIO
+# non-seekable for the whole frag-no-mfra playback parses
+# fragments lazily (local proof: 1 jump vs 31 to EOF).
+# CI asserts avioJumps stays tiny on this splice path --
+# with the old seekable-restore it would jump ~25 times
+# (remaining moofs from the 8s splice point).
+$fragsepmoof = Join-Path $env:TEMP 'ci-sample-frag-sepmoof.mp4'
 # Long Chinese+Japanese filename (user 2026-12-30 打不开 log shape):
 # extension sits past char 80; must still open and play.
 $longName = Join-Path $env:TEMP 'TEST-001 一个很长很长的中文标题用来测试长文件名打开问题继续加长直到超过八十个字符仍然没有结束 - さくらみこ.mp4'
@@ -96,8 +111,11 @@ if (Test-Path $ffExe) {
     Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
   }
   Write-Host "[ci-selftest] fragaudiofirst splice ok=$audioFirstOk"
+  # Audio stream mapped first: separate_moof writes each
+  # fragment's audio moof/mdat ahead of its video moof/mdat.
+  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=60:size=640x360:rate=30' -f lavfi -i 'sine=frequency=440:duration=60' -map 1:a -map 0:v -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 120 -c:a aac -movflags frag_keyframe+empty_moov+default_base_moof+separate_moof+skip_trailer -frag_duration 4000000 $fragsepmoof
   if (Test-Path $mp4) { Copy-Item $mp4 $dat -Force; Copy-Item $mp4 $longName -Force }
-  $samplesOk = (Test-Path $mp4) -and (Test-Path $mkv) -and (Test-Path $ts) -and (Test-Path $mp3) -and (Test-Path $avi) -and (Test-Path $flac) -and (Test-Path $dat) -and (Test-Path $longName) -and (Test-Path $bigmp4) -and (Test-Path $fragmp4) -and (Test-Path $fragnomfra) -and (Test-Path $fragaudiofirst) -and $audioFirstOk
+  $samplesOk = (Test-Path $mp4) -and (Test-Path $mkv) -and (Test-Path $ts) -and (Test-Path $mp3) -and (Test-Path $avi) -and (Test-Path $flac) -and (Test-Path $dat) -and (Test-Path $longName) -and (Test-Path $bigmp4) -and (Test-Path $fragmp4) -and (Test-Path $fragnomfra) -and (Test-Path $fragaudiofirst) -and $audioFirstOk -and (Test-Path $fragsepmoof)
 }
 Write-Host "[ci-selftest] samples ok=$samplesOk"
 $results['samples'] = [bool]$samplesOk
@@ -130,6 +148,7 @@ if ($pkgExe -and $nodePkg -and $samplesOk) {
     $psi.EnvironmentVariables['CI_FRAGMP4'] = $fragmp4
     $psi.EnvironmentVariables['CI_FRAGNOMFRA'] = $fragnomfra
     $psi.EnvironmentVariables['CI_FRAGAUDIOFIRST'] = $fragaudiofirst
+    $psi.EnvironmentVariables['CI_FRAGSEPMOOF'] = $fragsepmoof
     $psi.EnvironmentVariables['CI_HWND'] = [string]$form.Handle
     $lp = [System.Diagnostics.Process]::Start($psi)
     $outTask = $lp.StandardOutput.ReadToEndAsync()

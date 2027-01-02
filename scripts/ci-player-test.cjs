@@ -13,8 +13,8 @@ const path = require('node:path');
 console.log(`[ci-player] host execPath=${process.execPath} electron=${process.versions.electron || 'none'}`);
 if (/node\.exe$/i.test(process.execPath)) { console.error('[ci-player] refusing plain node.exe host'); process.exit(2); }
 const addonPath = process.env.CI_NODE;
-const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3, avi: process.env.CI_AVI, flac: process.env.CI_FLAC, dat: process.env.CI_DAT, longname: process.env.CI_LONGNAME, bigmp4: process.env.CI_BIGMP4, fragmp4: process.env.CI_FRAGMP4, fragnomfra: process.env.CI_FRAGNOMFRA, fragaudiofirst: process.env.CI_FRAGAUDIOFIRST };
-if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3 || !files.avi || !files.flac || !files.dat || !files.longname || !files.bigmp4 || !files.fragmp4 || !files.fragnomfra || !files.fragaudiofirst) {
+const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3, avi: process.env.CI_AVI, flac: process.env.CI_FLAC, dat: process.env.CI_DAT, longname: process.env.CI_LONGNAME, bigmp4: process.env.CI_BIGMP4, fragmp4: process.env.CI_FRAGMP4, fragnomfra: process.env.CI_FRAGNOMFRA, fragaudiofirst: process.env.CI_FRAGAUDIOFIRST, fragsepmoof: process.env.CI_FRAGSEPMOOF };
+if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3 || !files.avi || !files.flac || !files.dat || !files.longname || !files.bigmp4 || !files.fragmp4 || !files.fragnomfra || !files.fragaudiofirst || !files.fragsepmoof) {
   console.error('CI_NODE/CI_MP4/CI_MKV/CI_TS/CI_MP3/CI_AVI/CI_FLAC/CI_DAT/CI_LONGNAME/CI_BIGMP4 missing'); process.exit(2);
 }
 process.env.PATH = `${path.dirname(addonPath)};${process.env.PATH || ''}`;
@@ -444,6 +444,43 @@ async function main() {
     `fragaudiofirst splicePreBytes=${afSplicePre} (splice pre-read missing) ${afTiming}`);
   perf = await waitPerf((p) => p.frames >= 20 && p.pos >= 7 && p.pos >= afSpliceBase, 20000, 'fragaudiofirst advance');
   console.log(`[ci-player] fragaudiofirst PASS firstFrameMs=${afFirstMs} aPktsBeforeV=${afPkts} aGateMs=${afGateMs} spliceBase=${afSpliceBase} frames=${perf.frames} pos=${perf.pos}`);
+
+  // --- fragmented mp4, separate moof per track, audio first ---
+  // User 2027-01-02 19:29: splice resume queued 188 audio
+  // packets, then ONE av_read_frame blocked 15072ms scanning
+  // 2414 fragment headers across 3.1GB (avioJumps=2414;
+  // hot-cache repeat 98ms with avioJumps=3150 -- the scan
+  // always ran, cold disk made it 15s). Cause: seekable was
+  // restored after open, so the first root switch inside
+  // av_read_frame (first video sample lives in a later moof
+  // than the queued audio) made mov_read_default parse every
+  // remaining moof to complete the fragment index. Fix:
+  // frag-no-mfra stays non-seekable for the whole playback
+  // (seek is splice-reopen), fragments parse lazily.
+  // Local proof on this sample shape: seekable restored ->
+  // jumps to EOF before first video packet; kept 0 -> 1 jump.
+  // Assert the jump count, not just first-frame time: CI disk
+  // is hot, so the scan would be fast here and a time-only
+  // assert could not catch it. Old code jumps ~25 (remaining
+  // moofs from the 8s splice point in a 60s file).
+  mark = lines.length;
+  addon.load(files.fragsepmoof, 'ijkplayer', 8, '');
+  const smStarted = await waitFor((l) => l.startsWith('started '), 20000, 'fragsepmoof started', mark);
+  const smOpen = lines.slice(mark).find((l) => l.startsWith('step open ext='));
+  const smSpliceBase = Number(/spliceBase=([\d.]+)/.exec(smOpen || '')?.[1]);
+  const smSpliceOff = Number(/spliceOff=(-?\d+)/.exec(smOpen || '')?.[1]);
+  assert(smSpliceOff > 0 && smSpliceBase > 0 && smSpliceBase < 9,
+    `fragsepmoof spliceOff=${smSpliceOff} spliceBase=${smSpliceBase} (resume splice not taken) ${smOpen}`);
+  const smFirstMs = Number(/firstFrameMs=(\d+)/.exec(smStarted || '')?.[1]);
+  assert(smFirstMs >= 0 && smFirstMs < 3000,
+    `fragsepmoof firstFrameMs=${smFirstMs} ${smStarted}`);
+  const smTiming = await waitFor((l) => l.startsWith('step timing '),
+    10000, 'fragsepmoof timing breakdown', lineIndexFrom(mark, smStarted));
+  const smJumps = Number(/avioJumps=(\d+)/.exec(smTiming)?.[1]);
+  assert(smJumps >= 0 && smJumps <= 8,
+    `fragsepmoof avioJumps=${smJumps} (demuxer scanned fragments before first video packet) ${smTiming}`);
+  perf = await waitPerf((p) => p.frames >= 20 && p.pos >= smSpliceBase, 20000, 'fragsepmoof advance');
+  console.log(`[ci-player] fragsepmoof PASS firstFrameMs=${smFirstMs} avioJumps=${smJumps} spliceBase=${smSpliceBase} frames=${perf.frames} pos=${perf.pos}`);
 
   // --- nonexistent file: fast error-final, never hangs in open ---
   mark = lines.length;
