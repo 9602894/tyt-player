@@ -775,6 +775,18 @@ struct LocalAvioState{
   int64_t prefetchMs=0;
   int64_t jumpPrefetchBytes=0;
   int64_t prevReadEnd=-1;
+  // AVIO read stats until first video packet (demux freezes):
+  // 2027-01-02 splice resume readBlockMs=15816 with
+  // prefetchMs=56 -- touch claimed warm yet one
+  // av_read_frame blocked 15.8s. These fields name where
+  // the demuxer actually read (range/jumps/max single read
+  // + its offset) so the next log separates cold faults
+  // outside the prefetched range from a demuxer scan.
+  bool statsFrozen=false;
+  int64_t avioReads=0, avioJumpReads=0, avioBytes=0;
+  int64_t avioMaxReadMs=0, avioMaxReadOff=-1;
+  int64_t avioMinOff=-1, avioMaxOff=-1;
+  int64_t splicePreBytes=0, splicePreMs=0; // true sequential splice pre-read
   OpenInterruptCtx* ictx=nullptr;
 };
 static bool localAvioInterrupted(LocalAvioState* st){
@@ -1760,6 +1772,17 @@ static int localAvioRead(void* opaque,uint8_t* buf,int bufSize){
   // seek); fileOff is where bytes actually come from. Reads
   // never cross the splice seam in one call.
   int64_t fileOff=st->virtualToFile(st->pos);
+  const bool trackStats=!st->statsFrozen;
+  const int64_t readT0=trackStats?av_gettime():0;
+  auto noteRead=[&](int n){
+    if(!trackStats||n<=0)return;
+    st->avioReads++; st->avioBytes+=n;
+    if(st->prevReadEnd>=0&&llabs(fileOff-st->prevReadEnd)>64*1024)st->avioJumpReads++;
+    if(st->avioMinOff<0||fileOff<st->avioMinOff)st->avioMinOff=fileOff;
+    if(fileOff+n>st->avioMaxOff)st->avioMaxOff=fileOff+n;
+    int64_t ms=(av_gettime()-readT0)/1000;
+    if(ms>st->avioMaxReadMs){st->avioMaxReadMs=ms;st->avioMaxReadOff=fileOff;}
+  };
   if(st->spliceOff>0&&st->pos<st->firstMoofOff)
     bufSize=(int)std::min<int64_t>(bufSize,st->firstMoofOff-st->pos);
   // Jump read outside the prefetched head/moov ranges (mkv
@@ -1778,6 +1801,7 @@ static int localAvioRead(void* opaque,uint8_t* buf,int bufSize){
     int64_t avail=st->size-fileOff;
     int n=(int)std::min<int64_t>(bufSize,avail);
     if(!sehMemcpy(buf,st->view+fileOff,(size_t)n))return AVERROR_EOF;
+    noteRead(n);
     st->pos+=n; st->bytesRead+=n; st->prevReadEnd=fileOff+n;
     return n;
   }
@@ -1789,6 +1813,7 @@ static int localAvioRead(void* opaque,uint8_t* buf,int bufSize){
   if(!ReadFile(st->h,buf,(DWORD)bufSize,&got,nullptr)){
     return GetLastError()==ERROR_HANDLE_EOF?AVERROR_EOF:AVERROR(EIO);
   }
+  noteRead((int)got);
   st->bytesRead+=got; st->pos+=got; st->prevReadEnd=fileOff+got;
   return got==0?AVERROR_EOF:(int)got;
 }
@@ -1863,14 +1888,48 @@ static bool openLocalAvio(const std::string& pathUtf8,LocalAvioState& st,AVIOCon
     // absolute, so resolve against seekSec+origin or every
     // resume lands one origin early and drifts.
     if(seekSec>0.5&&resolveFragSeek(st,seekSec+(st.firstFragSec>0?st.firstFragSec:0))&&st.spliceOff>0){
-      // Splice target fragment is NOT in the prefetched head:
-      // touch it synchronously (cap 8MB) so resume/seek first
-      // frame does not fault the fragment in packet by packet
-      // (user log: splice reopen firstFrameMs~2000, jump
-      // prefetch was API-only and never landed in time).
+      // Splice target fragment is NOT in the prefetched head.
+      // Page-touch claimed warm in 2-56ms yet one
+      // av_read_frame then blocked 15.8s before the first
+      // video packet (2027-01-02 log): touch-one-byte does
+      // not prove the demuxer's actual read range is in
+      // cache. Instead walk boxes from the target moof and
+      // sequentially ReadFile the whole moof+mdat of the
+      // target + next two fragments (cap 48MB) into scratch
+      // before open -- a real sequential read the OS
+      // readahead can run ahead on, covering wherever the
+      // mdat actually sits, and splicePreMs reports its true
+      // cost in the timing line.
       auto pt0=av_gettime();
-      st.prefetchBytes+=prefetchLocalRange(st,st.spliceOff,8*1024*1024,true);
-      st.prefetchMs+=(av_gettime()-pt0)/1000;
+      int64_t rangeEnd=st.spliceOff;
+      int mdats=0;
+      for(int i=0;i<24&&rangeEnd+8<=st.size&&mdats<3;i++){
+        int64_t bs=0; char tp[5]; int hl=8;
+        if(!readBoxHdr(st,rangeEnd,st.size,bs,tp,hl)||bs<=0)break;
+        rangeEnd+=bs;
+        if(!strcmp(tp,"mdat"))mdats++;
+        if(rangeEnd-st.spliceOff>=48*1024*1024)break;
+      }
+      int64_t want=std::min<int64_t>(rangeEnd-st.spliceOff,48*1024*1024);
+      if(want>0){
+        std::vector<uint8_t> scratch(1024*1024);
+        LARGE_INTEGER dist; dist.QuadPart=st.spliceOff;
+        if(SetFilePointerEx(st.h,dist,nullptr,FILE_BEGIN)){
+          int64_t done=0;
+          while(done<want&&!localAvioInterrupted(&st)){
+            DWORD chunk=(DWORD)std::min<int64_t>((int64_t)scratch.size(),want-done);
+            DWORD got=0;
+            if(!ReadFile(st.h,scratch.data(),chunk,&got,nullptr)||got==0)break;
+            done+=got;
+          }
+          st.splicePreBytes=done;
+          st.prefetchBytes+=done;
+        }
+        dist.QuadPart=0;
+        SetFilePointerEx(st.h,dist,nullptr,FILE_BEGIN);
+      }
+      st.splicePreMs=(av_gettime()-pt0)/1000;
+      st.prefetchMs+=st.splicePreMs;
     }
   }
   const int kAvioBuf=4*1024;
@@ -2399,13 +2458,19 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
             char b[160];snprintf(b,sizeof b,"started %dx%d hwdec=%s audio=%d firstFrameMs=%lld",
               it.fr->width,it.fr->height,hw?"d3d11va":"software",ac?1:0,
               g_loadT0.load()?(long long)((av_gettime()-g_loadT0.load())/1000):-1LL);out(b);
-            char tb[384];snprintf(tb,sizeof tb,
-              "step timing stopOld=%lld prefetch=%lld prefetchBytes=%lld openStartAt=%lld find=%lld codecs=%lld firstVPkt=%lld firstAPkt=%lld aPktsBeforeV=%lld aGateMs=%lld readBlockMs=%lld aDropBeforeV=%lld firstVFrame=%lld firstRenderTry=%lld renderFails=%lld total=%lld",
+            char tb[640];snprintf(tb,sizeof tb,
+              "step timing stopOld=%lld prefetch=%lld prefetchBytes=%lld splicePreBytes=%lld splicePreMs=%lld openStartAt=%lld find=%lld codecs=%lld firstVPkt=%lld firstAPkt=%lld aPktsBeforeV=%lld aGateMs=%lld readBlockMs=%lld aDropBeforeV=%lld avioReads=%lld avioKB=%lld avioJumps=%lld avioMaxMs=%lld avioMaxOff=%lld avioRangeMB=%lld firstVFrame=%lld firstRenderTry=%lld renderFails=%lld total=%lld",
               g_stopOldMs.load(),(long long)lavio.prefetchMs,
               (long long)lavio.prefetchBytes,
+              (long long)lavio.splicePreBytes,(long long)lavio.splicePreMs,
               (long long)((openT0-(g_loadT0.load()?g_loadT0.load():openT0))/1000),
               findMs,codecMs,tFirstVPkt.load(),tFirstAPkt.load(),
               aPktsBeforeV.load(),aGateMs.load(),readBlockMs.load(),aDropBeforeV.load(),
+              (long long)lavio.avioReads,(long long)(lavio.avioBytes/1024),
+              (long long)lavio.avioJumpReads,(long long)lavio.avioMaxReadMs,
+              (long long)lavio.avioMaxReadOff,
+              (long long)((lavio.avioMaxOff>lavio.avioMinOff&&lavio.avioMinOff>=0)
+                ?(lavio.avioMaxOff-lavio.avioMinOff)/(1024*1024):0),
               tFirstVFrame.load(),tFirstRenderTry.load(),
               renderFailsBeforeStarted.load(),msSinceLoad());out(tb);}
           if(!gated){ gated=true;
@@ -2647,7 +2712,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
           }
           lastDts[idx]=dts; lastDur[idx]=dur;
         }
-        if(idx==0&&tFirstVPkt.load()<0)tFirstVPkt=msSinceLoad();
+        if(idx==0&&tFirstVPkt.load()<0){tFirstVPkt=msSinceLoad();lavio.statsFrozen=true;}
         if(idx==1){
           if(tFirstAPkt.load()<0)tFirstAPkt=msSinceLoad();
           if(tFirstVPkt.load()<0)aPktsBeforeV++;

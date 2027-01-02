@@ -402,6 +402,15 @@ async function main() {
   const afGateMs = Number(/aGateMs=(\d+)/.exec(afTiming)?.[1]);
   assert(afGateMs >= 0 && afGateMs <= 750,
     `fragaudiofirst aGateMs=${afGateMs} (gate wait not total-capped) ${afTiming}`);
+  // Splice pre-read must really cover the target fragment
+  // (sequential ReadFile, not page touch) and the timing line
+  // must carry the AVIO read-range stats that name where the
+  // demuxer read before the first video packet.
+  const afSplicePre = Number(/splicePreBytes=(\d+)/.exec(afTiming)?.[1]);
+  assert(afSplicePre > 0 && /avioReads=\d+/.test(afTiming)
+    && /avioJumps=\d+/.test(afTiming) && /avioMaxMs=\d+/.test(afTiming)
+    && /avioRangeMB=\d+/.test(afTiming),
+    `fragaudiofirst splicePreBytes=${afSplicePre} (splice pre-read missing) ${afTiming}`);
   perf = await waitPerf((p) => p.frames >= 20 && p.pos >= 7 && p.pos >= afSpliceBase, 20000, 'fragaudiofirst advance');
   console.log(`[ci-player] fragaudiofirst PASS firstFrameMs=${afFirstMs} aPktsBeforeV=${afPkts} aGateMs=${afGateMs} spliceBase=${afSpliceBase} frames=${perf.frames} pos=${perf.pos}`);
 

@@ -314,6 +314,23 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('aGateMs=');
     expect(native).toContain('readBlockMs=');
     expect(native).toContain('aDropBeforeV=');
+    // 2027-01-02 19:00 splice resume: gate capped (705ms)
+    // but readBlockMs=15816, prefetchMs=56 -- page-touch
+    // claimed the 8MB splice range warm yet one
+    // av_read_frame blocked 15.8s. Splice pre-read is now a
+    // real sequential ReadFile over target+next two
+    // fragments (box walk, cap 48MB), and the timing line
+    // carries AVIO read-range stats (reads/jumps/max single
+    // read + offset/range) frozen at the first video packet
+    // so the next log names where the demuxer actually read.
+    expect(native).toContain('splicePreBytes=');
+    expect(native).toContain('avioReads=');
+    expect(native).toContain('avioJumps=');
+    expect(native).toContain('avioMaxOff=');
+    expect(native).toContain('avioRangeMB=');
+    expect(native).toContain('lavio.statsFrozen=true');
+    expect(native).not.toContain('prefetchLocalRange(st,st.spliceOff,8*1024*1024,true)');
+    expect(ci).toContain('afSplicePre > 0');
     expect(native).toContain('dropAudioBeforeV');
     expect(native).toContain('hwdec device prewarm ok=');
     expect(native).toContain('ensureHwDevice()');
