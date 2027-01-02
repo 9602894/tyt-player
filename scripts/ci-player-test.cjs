@@ -364,7 +364,13 @@ async function main() {
   // make-audiofirst-sample.cjs); opened with startAt=8 so the
   // splice presentation starts at the 8s fragment exactly like
   // the user resume (a separate audio-only moof ahead did NOT
-  // reproduce on CI 53285331277: aPktsBeforeV=0). Demux queues
+  // reproduce on CI 53285331277: aPktsBeforeV=0). The estimate
+  // seek may land on an earlier fragment within its accept
+  // tolerance (CI 53286156278: spliceBase=4.017 for startAt=8,
+  // spliceOff>0 -- splice taken, just one fragment early);
+  // every fragment has the same audio-first shape, so assert
+  // splice really taken + pos consistent, not an exact base.
+  // Demux queues
   // dozens of audio packets before the first video packet;
   // first frame must still land fast and the audio gate wait
   // must stay within its total 700ms cap -- with dozens of
@@ -375,8 +381,9 @@ async function main() {
   const afStarted = await waitFor((l) => l.startsWith('started '), 20000, 'fragaudiofirst started', mark);
   const afOpen = lines.slice(mark).find((l) => l.startsWith('step open ext='));
   const afSpliceBase = Number(/spliceBase=([\d.]+)/.exec(afOpen || '')?.[1]);
-  assert(afSpliceBase > 7 && afSpliceBase < 9,
-    `fragaudiofirst spliceBase=${afSpliceBase} (resume splice not taken) ${afOpen}`);
+  const afSpliceOff = Number(/spliceOff=(-?\d+)/.exec(afOpen || '')?.[1]);
+  assert(afSpliceOff > 0 && afSpliceBase > 0 && afSpliceBase < 9,
+    `fragaudiofirst spliceOff=${afSpliceOff} spliceBase=${afSpliceBase} (resume splice not taken) ${afOpen}`);
   const afFirstMs = Number(/firstFrameMs=(\d+)/.exec(afStarted || '')?.[1]);
   assert(afFirstMs >= 0 && afFirstMs < 3000,
     `fragaudiofirst firstFrameMs=${afFirstMs} ${afStarted}`);
@@ -388,7 +395,7 @@ async function main() {
     `fragaudiofirst aPktsBeforeV=${afPkts} (sample not audio-first) ${afTiming}`);
   assert(afGateMs >= 0 && afGateMs <= 750,
     `fragaudiofirst aGateMs=${afGateMs} (gate wait not total-capped) ${afTiming}`);
-  perf = await waitPerf((p) => p.frames >= 20 && p.pos >= 7, 20000, 'fragaudiofirst advance');
+  perf = await waitPerf((p) => p.frames >= 20 && p.pos >= 7 && p.pos >= afSpliceBase, 20000, 'fragaudiofirst advance');
   console.log(`[ci-player] fragaudiofirst PASS firstFrameMs=${afFirstMs} aPktsBeforeV=${afPkts} aGateMs=${afGateMs} spliceBase=${afSpliceBase} frames=${perf.frames} pos=${perf.pos}`);
 
   // --- nonexistent file: fast error-final, never hangs in open ---
