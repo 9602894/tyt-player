@@ -13,8 +13,8 @@ const path = require('node:path');
 console.log(`[ci-player] host execPath=${process.execPath} electron=${process.versions.electron || 'none'}`);
 if (/node\.exe$/i.test(process.execPath)) { console.error('[ci-player] refusing plain node.exe host'); process.exit(2); }
 const addonPath = process.env.CI_NODE;
-const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3, avi: process.env.CI_AVI, flac: process.env.CI_FLAC, dat: process.env.CI_DAT, longname: process.env.CI_LONGNAME, bigmp4: process.env.CI_BIGMP4, fragmp4: process.env.CI_FRAGMP4, fragnomfra: process.env.CI_FRAGNOMFRA };
-if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3 || !files.avi || !files.flac || !files.dat || !files.longname || !files.bigmp4 || !files.fragmp4 || !files.fragnomfra) {
+const files = { mp4: process.env.CI_MP4, mkv: process.env.CI_MKV, ts: process.env.CI_TS, mp3: process.env.CI_MP3, avi: process.env.CI_AVI, flac: process.env.CI_FLAC, dat: process.env.CI_DAT, longname: process.env.CI_LONGNAME, bigmp4: process.env.CI_BIGMP4, fragmp4: process.env.CI_FRAGMP4, fragnomfra: process.env.CI_FRAGNOMFRA, fragaudiofirst: process.env.CI_FRAGAUDIOFIRST };
+if (!addonPath || !files.mp4 || !files.mkv || !files.ts || !files.mp3 || !files.avi || !files.flac || !files.dat || !files.longname || !files.bigmp4 || !files.fragmp4 || !files.fragnomfra || !files.fragaudiofirst) {
   console.error('CI_NODE/CI_MP4/CI_MKV/CI_TS/CI_MP3/CI_AVI/CI_FLAC/CI_DAT/CI_LONGNAME/CI_BIGMP4 missing'); process.exit(2);
 }
 process.env.PATH = `${path.dirname(addonPath)};${process.env.PATH || ''}`;
@@ -274,8 +274,16 @@ async function main() {
   const fnTiming = await waitFor((l) => l.startsWith('step timing '),
     10000, 'fragnomfra timing breakdown', mark);
   assert(fnTiming && /stopOld=\d+/.test(fnTiming) && /firstVPkt=\d+/.test(fnTiming)
-    && /aPktsBeforeV=\d+/.test(fnTiming) && /firstVFrame=\d+/.test(fnTiming),
+    && /aPktsBeforeV=\d+/.test(fnTiming) && /firstVFrame=\d+/.test(fnTiming)
+    && /aGateMs=\d+/.test(fnTiming) && /readBlockMs=\d+/.test(fnTiming)
+    && /aDropBeforeV=\d+/.test(fnTiming),
     'fragnomfra timing breakdown missing: ' + fnTiming);
+  // Audio gate is a TOTAL 700ms cap, never per packet (user
+  // 2027-01-02: aPktsBeforeV=188, aq drained 3 packets/2s,
+  // aclock +0.68s in 23s wall, firstFrameMs=25473).
+  const fnGateMs = Number(/aGateMs=(\d+)/.exec(fnTiming)?.[1]);
+  assert(fnGateMs >= 0 && fnGateMs <= 750,
+    `fragnomfra aGateMs=${fnGateMs} (gate wait not total-capped) ${fnTiming}`);
   assert(lines.slice(mark).some((l) => l.startsWith('frag index deferred')),
     'fragnomfra indexer not deferred until first frame');
   const fnOpen = lines.slice(mark).find((l) => l.startsWith('step open ext='));
@@ -347,6 +355,31 @@ async function main() {
   assert(lines.slice(mark).some((l) => l.startsWith('frag index cache hit')),
     'prewarm cache did not hit on open');
   console.log(`[ci-player] prewarm PASS firstFrameMs=${pwFirstMs} ${pwDone}`);
+
+  // --- fragmented mp4, audio packets before first video packet ---
+  // User 2027-01-02 resume splice: aPktsBeforeV=188 (a whole 4s
+  // audio fragment queued before the first video packet),
+  // firstFrameMs=25473. Sample shape: first moof is audio-only
+  // (video setpts +4s, frag_duration 4s), so demux queues dozens
+  // of audio packets before the first video packet. First frame
+  // must still land fast and the audio gate wait must stay
+  // within its total 700ms cap.
+  mark = lines.length;
+  addon.load(files.fragaudiofirst, 'ijkplayer', 0, '');
+  const afStarted = await waitFor((l) => l.startsWith('started '), 20000, 'fragaudiofirst started', mark);
+  const afFirstMs = Number(/firstFrameMs=(\d+)/.exec(afStarted || '')?.[1]);
+  assert(afFirstMs >= 0 && afFirstMs < 3000,
+    `fragaudiofirst firstFrameMs=${afFirstMs} ${afStarted}`);
+  const afTiming = await waitFor((l) => l.startsWith('step timing '),
+    10000, 'fragaudiofirst timing breakdown', mark);
+  const afPkts = Number(/aPktsBeforeV=(\d+)/.exec(afTiming)?.[1]);
+  const afGateMs = Number(/aGateMs=(\d+)/.exec(afTiming)?.[1]);
+  assert(afPkts >= 20,
+    `fragaudiofirst aPktsBeforeV=${afPkts} (sample not audio-first) ${afTiming}`);
+  assert(afGateMs >= 0 && afGateMs <= 750,
+    `fragaudiofirst aGateMs=${afGateMs} (gate wait not total-capped) ${afTiming}`);
+  perf = await waitPerf((p) => p.frames >= 20, 20000, 'fragaudiofirst advance');
+  console.log(`[ci-player] fragaudiofirst PASS firstFrameMs=${afFirstMs} aPktsBeforeV=${afPkts} aGateMs=${afGateMs} frames=${perf.frames}`);
 
   // --- nonexistent file: fast error-final, never hangs in open ---
   mark = lines.length;

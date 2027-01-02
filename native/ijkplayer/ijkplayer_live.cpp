@@ -406,6 +406,12 @@ struct MediaClock{
     double g=drift+av_gettime()/1e6; return g<pts+0.25?g:pts+0.25;}
 };
 static AVBufferRef* g_hwdev=nullptr; // D3D11VA device, process-wide
+static std::mutex g_hwMtx;
+static AVBufferRef* ensureHwDevice(){
+  std::lock_guard<std::mutex>lk(g_hwMtx);
+  if(!g_hwdev&&av_hwdevice_ctx_create(&g_hwdev,AV_HWDEVICE_TYPE_D3D11VA,nullptr,nullptr,0)!=0)
+    g_hwdev=nullptr;
+  return g_hwdev; }
 static enum AVPixelFormat getFmt(AVCodecContext* ctx,const enum AVPixelFormat* f){
   for(auto p=f;*p!=-1;p++) if(*p==AV_PIX_FMT_D3D11){
     if(!g_hwdev) break;
@@ -2160,10 +2166,12 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       out("error video codec ctx"); if(vc)avcodec_free_context(&vc);
       closeIc();Sleep(300);retries++;continue;}
     vc->thread_count=1; vc->skip_loop_filter=AVDISCARD_ALL;
-    static std::mutex hwMtx; AVBufferRef* hwdev=nullptr;
-    {std::lock_guard<std::mutex>hl(hwMtx);
-     if(!g_hwdev&&av_hwdevice_ctx_create(&g_hwdev,AV_HWDEVICE_TYPE_D3D11VA,nullptr,nullptr,0)!=0)g_hwdev=nullptr;
-     hwdev=g_hwdev;}
+    // Device is prewarmed at init (jsInit background thread):
+    // first-load codec segment was ~600ms in the 2027-01-02
+    // user log (codecs=2006, open_input done at 416ms of it),
+    // most of it first-time D3D11VA device creation on the
+    // click path. ensureHwDevice is a no-op once warm.
+    AVBufferRef* hwdev=ensureHwDevice();
     if(hwdev){ vc->hw_device_ctx=av_buffer_ref(hwdev); vc->get_format=getFmt; hw=true; }
     const AVCodec* vcodec=avcodec_find_decoder(vc->codec_id);
     if(!vcodec){out("error no video decoder");avcodec_free_context(&vc);closeIc();Sleep(300);retries++;continue;}
@@ -2222,7 +2230,8 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       long long t0=g_loadT0.load();
       return t0?(av_gettime()-t0)/1000:-1; };
     std::atomic<long long> tFirstVPkt{-1},tFirstAPkt{-1},tFirstVFrame{-1},
-      tFirstRenderTry{-1},renderFailsBeforeStarted{0},aPktsBeforeV{0};
+      tFirstRenderTry{-1},renderFailsBeforeStarted{0},aPktsBeforeV{0},
+      aGateMs{0},readBlockMs{0},aDropBeforeV{0};
     long long codecMs=msSinceLoad();
     std::atomic<long long> frames{0},drops{0},readBytes{0};
     std::atomic<long long> vDecMs{0},vDecN{0},aDecMs{0},aDecN{0},rDiffMs{0},rDiffN{0};
@@ -2390,12 +2399,13 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
               it.fr->width,it.fr->height,hw?"d3d11va":"software",ac?1:0,
               g_loadT0.load()?(long long)((av_gettime()-g_loadT0.load())/1000):-1LL);out(b);
             char tb[384];snprintf(tb,sizeof tb,
-              "step timing stopOld=%lld prefetch=%lld prefetchBytes=%lld openStartAt=%lld find=%lld codecs=%lld firstVPkt=%lld firstAPkt=%lld aPktsBeforeV=%lld firstVFrame=%lld firstRenderTry=%lld renderFails=%lld total=%lld",
+              "step timing stopOld=%lld prefetch=%lld prefetchBytes=%lld openStartAt=%lld find=%lld codecs=%lld firstVPkt=%lld firstAPkt=%lld aPktsBeforeV=%lld aGateMs=%lld readBlockMs=%lld aDropBeforeV=%lld firstVFrame=%lld firstRenderTry=%lld renderFails=%lld total=%lld",
               g_stopOldMs.load(),(long long)lavio.prefetchMs,
               (long long)lavio.prefetchBytes,
               (long long)((openT0-(g_loadT0.load()?g_loadT0.load():openT0))/1000),
               findMs,codecMs,tFirstVPkt.load(),tFirstAPkt.load(),
-              aPktsBeforeV.load(),tFirstVFrame.load(),tFirstRenderTry.load(),
+              aPktsBeforeV.load(),aGateMs.load(),readBlockMs.load(),aDropBeforeV.load(),
+              tFirstVFrame.load(),tFirstRenderTry.load(),
               renderFailsBeforeStarted.load(),msSinceLoad());out(tb);}
           if(!gated){ gated=true;
             // Prebuffer gate: poster shown, audio held until ~1s is
@@ -2419,6 +2429,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       if(!ac){CoUninitialize();return;}
       g_audioActive=true;
       AVFrame* fr=av_frame_alloc(); SwrContext* swr=nullptr; bool wroteAudio=false; double curSpeed=0;
+      long long gateDeadlineUs=0; // total gate cap across packets, see wait below
       bool devicePaused=false;
       // Park while paused: stop the device (queued samples kept,
       // sound stops now), ack the pause epoch, resume on unpark.
@@ -2455,16 +2466,26 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
           int n=swr_convert(swr,&o,cap,(const uint8_t**)fr->data,fr->nb_samples);
           if(n>0&&haveAudio){
             {auto w0=av_gettime();
-             // Gate cap 700ms, not 5s: user log 2027-01-01
-             // first-audio=5314/5821ms, aDecAvgMs=5034 -- the
-             // audio thread sat in this wait the full 5s while
-             // first frame was still missing, so sound and the
-             // master clock started seconds late and dragged
-             // first frame with them. Poster gate is a nicety;
-             // audio/clock must not wait on video beyond this.
-             while(!gateOpen.load()&&gen==g_gen.load()&&!g_quit.load()&&av_gettime()-w0<700000){
-               if(g_paused.load()){ parkAudioIfPaused(); w0=av_gettime(); continue; }
+             // Gate cap 700ms TOTAL, not per packet. The cap was
+             // per-packet (w0 reset every frame): gateOpen only
+             // opens on the first video frame, so while that
+             // frame was missing every audio packet waited the
+             // full 700ms -- user log 2027-01-02 resume splice:
+             // aPktsBeforeV=188, aq drained exactly 3 packets
+             // per 2s perf line, aclock advanced 0.68s in 23s
+             // wall, firstFrameMs=25473. One deadline for the
+             // whole startup: after 700ms the gate expires open
+             // and audio/clock run realtime whether or not the
+             // first frame has arrived. Poster gate is a
+             // nicety; audio must never crawl packet by packet.
+             if(!gateOpen.load()&&gateDeadlineUs==0)gateDeadlineUs=w0+700000;
+             while(!gateOpen.load()&&gen==g_gen.load()&&!g_quit.load()&&av_gettime()<gateDeadlineUs){
+               if(g_paused.load()){ parkAudioIfPaused();
+                 gateDeadlineUs=av_gettime()+700000; continue; }
                Sleep(5); }
+             if(!gateOpen.load()&&gen==g_gen.load()&&!g_quit.load())
+               gateOpen=true; // gate expired: total cap reached
+             aGateMs+=(av_gettime()-w0)/1000;
              dt0+=av_gettime()-w0; } // gate wait is not decode time
             // Gen guard: a previous run's audio thread can wake
             // from the gate wait after a new load and emit a
@@ -2582,7 +2603,18 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
               : (vi>=0&&vq.size()>DefaultLoadControl::maxBufferVideoSamples)))
         Sleep(20);
       if(gen!=g_gen.load()||g_quit.load())break;
+      auto readT0=av_gettime();
       int r=av_read_frame(ic,pkt);
+      // Longest single av_read_frame before the first video
+      // packet: separates an IO/demuxer block (readBlockMs
+      // huge, queue innocent) from queue/gate stalls in the
+      // timing line. 2027-01-02: 188 audio packets queued in
+      // <1s, then firstVPkt 23s later with aq never near its
+      // cap and pre-started backpressure ignoring audio --
+      // the wait was inside this call, not in our queues.
+      if(tFirstVPkt.load()<0){
+        long long rb=(av_gettime()-readT0)/1000;
+        if(rb>readBlockMs.load())readBlockMs=rb; }
       if(r<0)break;
       readBytes+=pkt->size;
       if(pkt->stream_index==vi||pkt->stream_index==ai){
@@ -2619,8 +2651,23 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
           if(tFirstAPkt.load()<0)tFirstAPkt=msSinceLoad();
           if(tFirstVPkt.load()<0)aPktsBeforeV++;
         }
-        auto*c=av_packet_clone(pkt);
-        if(c){ if(idx==0)vq.push(c,true); else aq.push(c,false); }
+        // Before the first video packet, audio must not pile
+        // up unbounded while demux hunts for video data: if
+        // the hunt has already taken >1.5s of wall time and
+        // 64+ audio packets (~1.4s) are queued, drop further
+        // audio instead of queueing/decoding it, so demux
+        // crosses the audio segment at full speed and the
+        // clock does not run seconds ahead of the picture.
+        // Fast audio-first fragments (whole fragment read in
+        // <1.5s, the normal splice resume) keep every packet
+        // and stay in sync -- no gap is created there.
+        bool dropAudioBeforeV=idx==1&&vi>=0&&tFirstVPkt.load()<0&&
+          aq.size()>=64&&tFirstAPkt.load()>=0&&
+          msSinceLoad()-tFirstAPkt.load()>1500;
+        if(dropAudioBeforeV)aDropBeforeV++;
+        else{
+          auto*c=av_packet_clone(pkt);
+          if(c){ if(idx==0)vq.push(c,true); else aq.push(c,false); } }
       }
       av_packet_unref(pkt);
     }
@@ -2715,6 +2762,14 @@ static napi_value jsInitImpl(napi_env env,napi_callback_info info){ nlog("jsInit
       g_tsfn=nullptr; napi_throw_error(env,nullptr,"create_threadsafe_function failed");return nullptr;}
     napi_unref_threadsafe_function(env,g_tsfn); }}
   g_quit=false; g_disposed=false;
+  // Prewarm the D3D11VA device off the click path (see codec
+  // segment note in ijkPlayerRun). Detached, once per process;
+  // ensureHwDevice is mutex-guarded if a load races it.
+  {static std::atomic<bool> hwPrewarmStarted{false};
+   if(!hwPrewarmStarted.exchange(true))
+     std::thread([]{ auto t0=av_gettime(); AVBufferRef* d=ensureHwDevice();
+       char b[96];snprintf(b,sizeof b,"hwdec device prewarm ok=%d ms=%lld",d?1:0,
+         (long long)((av_gettime()-t0)/1000));out(b); }).detach();}
   ensureWindow(parent,hidden);
   nlog("jsInit done");
   napi_value r; napi_get_undefined(env,&r); return r;

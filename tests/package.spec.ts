@@ -272,8 +272,29 @@ describe('product identity + single ijkplayer kernel', () => {
     // playlist prewarm builds the cache before the click.
     expect(native).toContain('step timing stopOld=');
     expect(native).toContain('aPktsBeforeV=');
-    expect(native).toContain('av_gettime()-w0<700000');
     expect(native).not.toContain('av_gettime()-w0<5000000');
+    // 2027-01-02 resume splice firstFrameMs=25473: the 700ms
+    // audio gate cap was PER PACKET (w0 reset each frame) and
+    // gateOpen only opens on the first video frame, so audio
+    // crawled 1 packet/700ms (aq -3 per 2s perf, aclock
+    // +0.68s in 23s wall) while aPktsBeforeV=188. The cap is
+    // now one total deadline that expires the gate open;
+    // timing line carries aGateMs/readBlockMs/aDropBeforeV so
+    // the next log separates gate crawl from an av_read_frame
+    // IO block. D3D11VA device prewarms at init, off the
+    // click path (codecs segment ~600ms first load).
+    expect(native).toContain('gateDeadlineUs=w0+700000');
+    expect(native).toContain('gate expired: total cap reached');
+    expect(native).not.toContain('av_gettime()-w0<700000');
+    expect(native).toContain('aGateMs=');
+    expect(native).toContain('readBlockMs=');
+    expect(native).toContain('aDropBeforeV=');
+    expect(native).toContain('dropAudioBeforeV');
+    expect(native).toContain('hwdec device prewarm ok=');
+    expect(native).toContain('ensureHwDevice()');
+    expect(ci).toContain('fragaudiofirst PASS firstFrameMs=');
+    expect(ci).toContain('afGateMs <= 750');
+    expect(ps1).toContain('CI_FRAGAUDIOFIRST');
     expect(native).toContain('frag index yield startup-in-flight');
     expect(native).toContain('jsPrewarmIndex');
     expect(native).toContain('frag index prewarm start (idle, lowest priority)');
