@@ -38,6 +38,7 @@
 #include <atomic>
 #include <vector>
 #include <algorithm>
+#include "audio_gate.h" // pure total-cap gate logic, unit-tested mirror in src/shared/audioGate.ts
 #include <cmath>
 #define NAPI_VERSION 8
 #include <node_api.h>
@@ -2429,7 +2430,7 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
       if(!ac){CoUninitialize();return;}
       g_audioActive=true;
       AVFrame* fr=av_frame_alloc(); SwrContext* swr=nullptr; bool wroteAudio=false; double curSpeed=0;
-      long long gateDeadlineUs=0; // total gate cap across packets, see wait below
+      AudioGate audioGate; // total gate cap across packets, see wait below
       bool devicePaused=false;
       // Park while paused: stop the device (queued samples kept,
       // sound stops now), ack the pause epoch, resume on unpark.
@@ -2478,10 +2479,10 @@ static void ijkPlayerRun(int gen,const std::string& url,double seekSec=0){
              // and audio/clock run realtime whether or not the
              // first frame has arrived. Poster gate is a
              // nicety; audio must never crawl packet by packet.
-             if(!gateOpen.load()&&gateDeadlineUs==0)gateDeadlineUs=w0+700000;
-             while(!gateOpen.load()&&gen==g_gen.load()&&!g_quit.load()&&av_gettime()<gateDeadlineUs){
+             audioGate.armIfNeeded(gateOpen.load(),w0);
+             while(audioGate.shouldWait(gateOpen.load(),av_gettime())&&gen==g_gen.load()&&!g_quit.load()){
                if(g_paused.load()){ parkAudioIfPaused();
-                 gateDeadlineUs=av_gettime()+700000; continue; }
+                 audioGate.rearmAfterPause(av_gettime()); continue; }
                Sleep(5); }
              if(!gateOpen.load()&&gen==g_gen.load()&&!g_quit.load())
                gateOpen=true; // gate expired: total cap reached

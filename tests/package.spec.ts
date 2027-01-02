@@ -283,14 +283,34 @@ describe('product identity + single ijkplayer kernel', () => {
     // the next log separates gate crawl from an av_read_frame
     // IO block. D3D11VA device prewarms at init, off the
     // click path (codecs segment ~600ms first load).
-    expect(native).toContain('gateDeadlineUs=w0+700000');
-    // Deadline is set ONCE (first gated packet), never reset
-    // per packet -- the set-once guard is what separates the
-    // total cap from the 700ms/packet crawl even if a future
-    // demuxer stops producing audio-first packet order.
-    expect(native).toContain('if(!gateOpen.load()&&gateDeadlineUs==0)gateDeadlineUs=w0+700000;');
+    // Gate logic extracted to native/ijkplayer/audio_gate.h
+    // (pure, no FFmpeg/Win32) with a TS mirror
+    // src/shared/audioGate.ts: the CI demuxer interleaves and
+    // cannot reproduce the audio-first queue (CI 53286670280:
+    // splice ok, aPktsBeforeV=0, firstVPkt=firstAPkt=66), so
+    // tests/audioGate.spec.ts fake-clocks 188 queued audio
+    // packets against the mirror and proves the old
+    // per-packet wait fails the <=700ms assertion. These locks
+    // bind header + mirror + call site so they cannot drift:
+    // same cap, deadline set ONCE (first gated packet), never
+    // reset per packet -- the set-once guard is what separates
+    // the total cap from the 700ms/packet crawl.
+    const gateH = read('native/ijkplayer/audio_gate.h');
+    const gateTs = read('src/shared/audioGate.ts');
+    expect(native).toContain('#include "audio_gate.h"');
+    expect(native).toContain('audioGate.armIfNeeded(gateOpen.load(),w0)');
+    expect(native).toContain('audioGate.shouldWait(gateOpen.load(),av_gettime())');
+    expect(native).toContain('audioGate.rearmAfterPause(av_gettime())');
+    expect(gateH).toContain('if (!gateOpen && deadlineUs == 0)');
+    expect(gateH).toContain('deadlineUs = nowUs + kCapUs');
+    expect(gateTs).toContain('if (!gateOpen && this.deadlineMs === 0)');
+    const capUs = Number(/kCapUs = (\d+)/.exec(gateH)?.[1]);
+    const capMs = Number(/AUDIO_GATE_CAP_MS = (\d+)/.exec(gateTs)?.[1]);
+    expect(capUs).toBe(700000);
+    expect(capMs * 1000).toBe(capUs);
     expect(native).toContain('gate expired: total cap reached');
     expect(native).not.toContain('av_gettime()-w0<700000');
+    expect(native).not.toContain('gateDeadlineUs');
     expect(native).toContain('aGateMs=');
     expect(native).toContain('readBlockMs=');
     expect(native).toContain('aDropBeforeV=');
@@ -299,7 +319,14 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('ensureHwDevice()');
     expect(ci).toContain('fragaudiofirst PASS firstFrameMs=');
     expect(ci).toContain('afGateMs <= 750');
-    expect(ci).toContain('afPkts >= 20');
+    expect(ci).toContain('afFirstMs < 3000');
+    // aPktsBeforeV recorded, not asserted (CI demuxer cannot
+    // reproduce the shape; unit test + static locks + aGateMs
+    // are the three layers). Never re-add the packet-count
+    // assert -- it failed on sample shape, not on the product.
+    expect(ci).toContain('aPktsBeforeV is recorded, not asserted');
+    expect(ci).not.toContain('afPkts >= 20');
+    expect(ci).toContain('aPktsBeforeV=${afPkts}');
     expect(ps1).toContain('CI_FRAGAUDIOFIRST');
     // CI 53284632383: setpts+frag_duration sample muxed
     // interleaved on CI ffmpeg (aPktsBeforeV=0) though local
