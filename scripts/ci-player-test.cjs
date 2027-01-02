@@ -358,16 +358,25 @@ async function main() {
 
   // --- fragmented mp4, audio packets before first video packet ---
   // User 2027-01-02 resume splice: aPktsBeforeV=188 (a whole 4s
-  // audio fragment queued before the first video packet),
-  // firstFrameMs=25473. Sample shape: first moof is audio-only
-  // (~4s AAC spliced ahead by box surgery, see
-  // make-audiofirst-sample.cjs), so demux queues dozens
-  // of audio packets before the first video packet. First frame
-  // must still land fast and the audio gate wait must stay
-  // within its total 700ms cap.
+  // audio segment queued before the first video packet),
+  // firstFrameMs=25473. Sample shape: every moof carries the
+  // audio traf + mdat segment ahead of video (box surgery, see
+  // make-audiofirst-sample.cjs); opened with startAt=8 so the
+  // splice presentation starts at the 8s fragment exactly like
+  // the user resume (a separate audio-only moof ahead did NOT
+  // reproduce on CI 53285331277: aPktsBeforeV=0). Demux queues
+  // dozens of audio packets before the first video packet;
+  // first frame must still land fast and the audio gate wait
+  // must stay within its total 700ms cap -- with dozens of
+  // audio packets ahead, a per-packet 700ms gate crawl would
+  // blow both the aGateMs cap and the firstFrameMs ceiling.
   mark = lines.length;
-  addon.load(files.fragaudiofirst, 'ijkplayer', 0, '');
+  addon.load(files.fragaudiofirst, 'ijkplayer', 8, '');
   const afStarted = await waitFor((l) => l.startsWith('started '), 20000, 'fragaudiofirst started', mark);
+  const afOpen = lines.slice(mark).find((l) => l.startsWith('step open ext='));
+  const afSpliceBase = Number(/spliceBase=([\d.]+)/.exec(afOpen || '')?.[1]);
+  assert(afSpliceBase > 7 && afSpliceBase < 9,
+    `fragaudiofirst spliceBase=${afSpliceBase} (resume splice not taken) ${afOpen}`);
   const afFirstMs = Number(/firstFrameMs=(\d+)/.exec(afStarted || '')?.[1]);
   assert(afFirstMs >= 0 && afFirstMs < 3000,
     `fragaudiofirst firstFrameMs=${afFirstMs} ${afStarted}`);
@@ -379,8 +388,8 @@ async function main() {
     `fragaudiofirst aPktsBeforeV=${afPkts} (sample not audio-first) ${afTiming}`);
   assert(afGateMs >= 0 && afGateMs <= 750,
     `fragaudiofirst aGateMs=${afGateMs} (gate wait not total-capped) ${afTiming}`);
-  perf = await waitPerf((p) => p.frames >= 20, 20000, 'fragaudiofirst advance');
-  console.log(`[ci-player] fragaudiofirst PASS firstFrameMs=${afFirstMs} aPktsBeforeV=${afPkts} aGateMs=${afGateMs} frames=${perf.frames}`);
+  perf = await waitPerf((p) => p.frames >= 20 && p.pos >= 7, 20000, 'fragaudiofirst advance');
+  console.log(`[ci-player] fragaudiofirst PASS firstFrameMs=${afFirstMs} aPktsBeforeV=${afPkts} aGateMs=${afGateMs} spliceBase=${afSpliceBase} frames=${perf.frames} pos=${perf.pos}`);
 
   // --- nonexistent file: fast error-final, never hangs in open ---
   mark = lines.length;

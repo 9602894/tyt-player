@@ -1,28 +1,36 @@
 // Build the fragaudiofirst CI sample deterministically by box
 // surgery, independent of the ffmpeg muxer's interleaving:
-//   node make-audiofirst-sample.cjs <avFrag.mp4> <audioFrag.mp4> <out.mp4> <shiftSec>
-// out = AV ftyp+moov, then the audio-only file's first moof+mdat
-// (tfhd track_id patched to the AV audio track, mfhd seq=1), then
-// every AV moof+mdat with mfhd seq+1 and each traf tfdt shifted
-// by shiftSec (the audio fragment's length). default_base_moof
-// keeps trun data-offsets moof-relative, so inserted boxes need
-// no offset fixups. The first moof is audio-only with ~4s of AAC
-// samples: demux queues dozens of audio packets before the first
-// video packet -- the user 2027-01-02 resume-splice shape
-// (aPktsBeforeV=188, firstFrameMs=25473).
+//   node make-audiofirst-sample.cjs <avFrag.mp4> <out.mp4>
+// Input: fragmented AV mp4, ~4s fragments (frag_keyframe +
+// empty_moov + default_base_moof, keyframe interval = fragment
+// length). Output: same file with every moof's trafs reordered
+// audio-first and the mdat payload segments reordered to match
+// (trun data-offsets rewritten, moof-relative under
+// default_base_moof). Each fragment then carries ~4s of AAC
+// samples physically ahead of the video samples -- the user
+// 2027-01-02 resume-splice shape (splice open at tfdt~1896,
+// aPktsBeforeV=188, firstFrameMs=25473, audio gate crawling
+// 700ms per packet). CI opens it with startAt=8 (splice
+// presentation: head + target moof), like the user resume.
 //
-// Why not setpts+frag_duration: CI run 53284632383 (gyan ffmpeg
-// release build) muxed that sample interleaved (aPktsBeforeV=0,
-// firstVPkt=95 firstAPkt=96) while local ffmpeg 9.1 produced 44
-// audio packets first. Muxer interleaving/timestamp
-// normalization is version-dependent; box order is not.
+// Why not a separate audio-only moof spliced ahead (previous
+// version): CI run 53285331277 splice self-check passed
+// (first moof pure audio, 174 samples) yet playback timing
+// was firstVPkt=49 firstAPkt=49 aPktsBeforeV=0 -- the CI
+// mov demuxer did not hand the lone audio fragment's packets
+// to the demux loop before the first video packet (fragment
+// queue / pts interleave across moofs erases the shape at
+// demux level). The user's file has audio and video trafs in
+// ONE moof with the audio segment first; that is the shape
+// reproduced here. Local proof (ffmpeg 9.1): reordered sample
+// splice presentation gives 43 audio packets before the first
+// video packet, first audio pts at the splice base.
 'use strict';
 const fs = require('node:fs');
 
-const [, , avPath, audioPath, outPath, shiftArg] = process.argv;
-const shiftSec = Number(shiftArg);
-if (!avPath || !audioPath || !outPath || !(shiftSec > 0)) {
-  console.error('usage: make-audiofirst-sample.cjs <avFrag.mp4> <audioFrag.mp4> <out.mp4> <shiftSec>');
+const [, , avPath, outPath] = process.argv;
+if (!avPath || !outPath) {
+  console.error('usage: make-audiofirst-sample.cjs <avFrag.mp4> <out.mp4>');
   process.exit(2);
 }
 
@@ -74,97 +82,123 @@ function trackTable(buf, moov) {
   return tracks;
 }
 
-// Patch one moof in place: mfhd seq += seqDelta (or set), each
-// traf tfdt += shiftSec*timescale(track), optional tfhd track_id
-// rewrite. Returns [{trackId, samples}] per traf.
-function patchMoof(buf, moof, tracks, { seqDelta = 0, seqSet = null, tfdtShiftSec = 0, trackIdMap = null }) {
-  const trafs = [];
-  for (const b of kids(buf, moof)) {
-    if (b.type === 'mfhd') {
-      const p = b.off + b.hdr + 4;
-      buf.writeUInt32BE(seqSet !== null ? seqSet : buf.readUInt32BE(p) + seqDelta, p);
-    } else if (b.type === 'traf') {
-      let trackId = 0, samples = 0;
-      const parts = kids(buf, b);
-      const tfhd = find(parts, 'tfhd');
-      if (!tfhd) fail('traf without tfhd');
-      trackId = buf.readUInt32BE(tfhd.off + tfhd.hdr + 4);
-      if (trackIdMap && trackIdMap.has(trackId)) {
-        trackId = trackIdMap.get(trackId);
-        buf.writeUInt32BE(trackId, tfhd.off + tfhd.hdr + 4);
-      }
-      const tfdt = find(parts, 'tfdt');
-      if (!tfdt) fail('traf without tfdt');
-      if (tfdtShiftSec) {
-        const track = tracks.get(trackId);
-        if (!track) fail(`tfdt shift unknown track ${trackId}`);
-        const delta = BigInt(Math.round(tfdtShiftSec * track.timescale));
-        const p = tfdt.off + tfdt.hdr + 4;
-        if (buf[tfdt.off + tfdt.hdr] === 1) buf.writeBigUInt64BE(buf.readBigUInt64BE(p) + delta, p);
-        else buf.writeUInt32BE(buf.readUInt32BE(p) + Number(delta), p);
-      }
-      for (const trun of parts.filter((x) => x.type === 'trun')) {
-        samples += buf.readUInt32BE(trun.off + trun.hdr + 4);
-      }
-      trafs.push({ trackId, samples });
-    }
+// One traf: track id, sample count, and its mdat segment
+// (trun data-offset is moof-relative under default_base_moof;
+// segment length = sum of trun sample sizes). Multiple truns
+// per traf are not produced by the CI muxer settings and are
+// rejected rather than silently mis-spliced.
+function trafInfo(buf, traf) {
+  const parts = kids(buf, traf);
+  const tfhd = find(parts, 'tfhd');
+  if (!tfhd) fail('traf without tfhd');
+  const tfhdFlags = buf.readUInt32BE(tfhd.off + tfhd.hdr) & 0xffffff;
+  if (!(tfhdFlags & 0x020000)) fail('tfhd without default_base_moof');
+  if (tfhdFlags & 0x000001) fail('tfhd with base-data-offset not supported');
+  const trackId = buf.readUInt32BE(tfhd.off + tfhd.hdr + 4);
+  const truns = parts.filter((x) => x.type === 'trun');
+  if (truns.length !== 1) fail(`traf trun count=${truns.length}, want 1`);
+  const trun = truns[0];
+  const flags = buf.readUInt32BE(trun.off + trun.hdr) & 0xffffff;
+  if (!(flags & 0x000001)) fail('trun without data-offset');
+  if (!(flags & 0x000200)) fail('trun without sample sizes');
+  const samples = buf.readUInt32BE(trun.off + trun.hdr + 4);
+  let p = trun.off + trun.hdr + 8;
+  const dataOffset = buf.readInt32BE(p); p += 4;
+  if (flags & 0x000004) p += 4; // first-sample-flags
+  let segLen = 0;
+  for (let s = 0; s < samples; s++) {
+    if (flags & 0x000100) p += 4; // sample-duration
+    segLen += buf.readUInt32BE(p); p += 4; // sample-size
+    if (flags & 0x000400) p += 4; // sample-flags
+    if (flags & 0x000800) p += 4; // sample-cto
   }
-  return trafs;
+  return { traf, trackId, samples, dataOffset, segLen };
 }
 
 const av = fs.readFileSync(avPath);
-const audio = fs.readFileSync(audioPath);
-const avTop = boxes(av, 0, av.length);
-const audioTop = boxes(audio, 0, audio.length);
-const avMoov = find(avTop, 'moov');
-if (!avMoov || avTop[0].type !== 'ftyp') fail('av input missing ftyp/moov');
-const tracks = trackTable(av, avMoov);
+const top = boxes(av, 0, av.length);
+const moov = find(top, 'moov');
+if (!moov || top[0].type !== 'ftyp') fail('av input missing ftyp/moov');
+const tracks = trackTable(av, moov);
 const audioTrack = [...tracks].find(([, t]) => t.handler === 'soun');
 const videoTrack = [...tracks].find(([, t]) => t.handler === 'vide');
 if (!audioTrack || !videoTrack) fail('av input must have one vide + one soun track');
 const [audioId] = audioTrack;
 const [videoId] = videoTrack;
 
-// Audio input: exactly one moof+mdat pair (single fragment), one
-// traf. Its track id is remapped onto the AV audio track.
-const aMoofs = audioTop.filter((b) => b.type === 'moof');
-if (aMoofs.length !== 1) fail(`audio input moof count=${aMoofs.length}, want 1`);
-const aMoof = aMoofs[0];
-const aMdat = audioTop[audioTop.indexOf(aMoof) + 1];
-if (!aMdat || aMdat.type !== 'mdat') fail('audio moof not followed by mdat');
-const audioFrag = Buffer.from(audio.subarray(aMoof.off, aMdat.off + aMdat.size));
-const aTrafs = patchMoof(audioFrag, boxes(audioFrag, 0, audioFrag.length)[0], tracks,
-  { seqSet: 1, trackIdMap: new Map([[1, audioId]]) });
-if (aTrafs.length !== 1 || aTrafs[0].trackId !== audioId) {
-  fail(`audio fragment trafs=${JSON.stringify(aTrafs)}`);
+const out = [];
+let moofCount = 0;
+let audioSamplesFirst = 0;
+for (let idx = 0; idx < top.length; idx++) {
+  const b = top[idx];
+  if (b.type !== 'moof') { out.push(av.subarray(b.off, b.off + b.size)); continue; }
+  const mdat = top[idx + 1];
+  if (!mdat || mdat.type !== 'mdat') fail('moof not followed by mdat');
+  moofCount++;
+  const parts = kids(av, b);
+  const mfhd = find(parts, 'mfhd');
+  const infos = parts.filter((x) => x.type === 'traf').map((t) => trafInfo(av, t));
+  if (infos.length !== 2) fail(`moof traf count=${infos.length}, want 2`);
+  const audio = infos.find((i) => i.trackId === audioId);
+  const video = infos.find((i) => i.trackId === videoId);
+  if (!audio || !video) fail(`moof trafs=${JSON.stringify(infos.map((i) => i.trackId))}`);
+  if (audio.samples < 100) {
+    fail(`audio traf samples=${audio.samples} < 100 (fragment too short)`);
+  }
+  if (moofCount === 1) audioSamplesFirst = audio.samples;
+  const payload = mdat.size - mdat.hdr;
+  if (audio.segLen + video.segLen !== payload) {
+    fail(`segment lengths ${audio.segLen}+${video.segLen} != mdat payload ${payload}`);
+  }
+  // Reorder: mfhd, audio traf, video traf; mdat payload audio
+  // segment then video segment. Moof size is unchanged (same
+  // boxes, new order), so trun data-offsets stay moof-relative
+  // with the audio segment right after the mdat header.
+  const ordered = [audio, video];
+  const moofBuf = Buffer.concat([
+    av.subarray(b.off, b.off + b.hdr),
+    av.subarray(mfhd.off, mfhd.off + mfhd.size),
+    ...ordered.map((i) => Buffer.from(av.subarray(i.traf.off, i.traf.off + i.traf.size))),
+  ]);
+  if (moofBuf.length !== b.size) fail('reordered moof size changed');
+  let payloadOff = 0;
+  const segs = [];
+  const newTrafs = kids(moofBuf, { off: 0, size: moofBuf.length, hdr: b.hdr })
+    .filter((x) => x.type === 'traf');
+  ordered.forEach((info, oi) => {
+    const trun = find(kids(moofBuf, newTrafs[oi]), 'trun');
+    moofBuf.writeInt32BE(b.size + mdat.hdr + payloadOff, trun.off + trun.hdr + 8);
+    segs.push(av.subarray(b.off + info.dataOffset, b.off + info.dataOffset + info.segLen));
+    payloadOff += info.segLen;
+  });
+  out.push(moofBuf, Buffer.concat([av.subarray(mdat.off, mdat.off + mdat.hdr), ...segs]));
+  idx++; // mdat consumed
 }
-if (aTrafs[0].samples < 20) fail(`audio fragment samples=${aTrafs[0].samples} < 20`);
+if (moofCount < 3) fail(`moof count=${moofCount} < 3 (splice target missing)`);
 
-// AV body: everything after moov, moofs shifted past the audio
-// fragment. Head keeps ftyp+moov (empty_moov declares both tracks).
-const avBody = Buffer.from(av.subarray(avMoov.off + avMoov.size));
-let avMoofCount = 0;
-for (const b of boxes(avBody, 0, avBody.length)) {
+const outBuf = Buffer.concat(out);
+if (outBuf.length !== av.length) fail('output size changed');
+
+// Self-check the written shape: every moof's first traf is the
+// audio track with >=100 samples and its segment starts right
+// after the mdat header, ahead of the video segment.
+// Generation fails loudly here instead of as a confusing
+// aPktsBeforeV=0 in CI.
+const outTop = boxes(outBuf, 0, outBuf.length);
+for (let idx = 0; idx < outTop.length; idx++) {
+  const b = outTop[idx];
   if (b.type !== 'moof') continue;
-  avMoofCount++;
-  patchMoof(avBody, b, tracks, { seqDelta: 1, tfdtShiftSec: shiftSec });
+  const mdat = outTop[idx + 1];
+  const infos = kids(outBuf, b).filter((x) => x.type === 'traf')
+    .map((t) => trafInfo(outBuf, t));
+  if (infos[0].trackId !== audioId || infos[0].samples < 100) {
+    fail(`audio traf first check failed: ${JSON.stringify(infos.map((i) => [i.trackId, i.samples]))}`);
+  }
+  if (infos[0].dataOffset !== b.size + mdat.hdr ||
+      infos[1].dataOffset !== b.size + mdat.hdr + infos[0].segLen) {
+    fail(`segment order check failed: offsets=${infos.map((i) => i.dataOffset)}`);
+  }
 }
-if (!avMoofCount) fail('av input has no moof');
-
-const out = Buffer.concat([av.subarray(0, avMoov.off + avMoov.size), audioFrag, avBody]);
-
-// Self-check the written shape: first moof audio-only with >=20
-// samples, second moof carries the video track. Generation fails
-// loudly here instead of as a confusing aPktsBeforeV=0 in CI.
-const outMoofs = boxes(out, 0, out.length).filter((b) => b.type === 'moof');
-const first = patchMoof(Buffer.from(out), outMoofs[0], tracks, {});
-const second = patchMoof(Buffer.from(out), outMoofs[1], tracks, {});
-if (first.length !== 1 || first[0].trackId !== audioId || first[0].samples < 20) {
-  fail(`first moof not audio-first: ${JSON.stringify(first)}`);
-}
-if (!second.some((t) => t.trackId === videoId)) {
-  fail(`second moof missing video traf: ${JSON.stringify(second)}`);
-}
-fs.writeFileSync(outPath, out);
-console.log(`[audiofirst] ok bytes=${out.length} audioSamplesFirst=${first[0].samples} ` +
-  `audioTrack=${audioId} videoTrack=${videoId} avMoofs=${avMoofCount} shiftSec=${shiftSec}`);
+fs.writeFileSync(outPath, outBuf);
+console.log(`[audiofirst] ok bytes=${outBuf.length} audioSamplesFirst=${audioSamplesFirst} ` +
+  `audioTrack=${audioId} videoTrack=${videoId} moofs=${moofCount}`);

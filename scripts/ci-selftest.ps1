@@ -46,20 +46,24 @@ $fragmp4 = Join-Path $env:TEMP 'ci-sample-frag.mp4'
 # estimated duration must replace first-fragment duration,
 # splice seek must land (libav seek silently clamps to 0).
 $fragnomfra = Join-Path $env:TEMP 'ci-sample-frag-nomfra.mp4'
-# Fragmented MP4 whose first moof is audio-only (~4s of AAC,
-# 174 samples): demux queues dozens of audio packets before the
-# first video packet -- user 2027-01-02 resume splice shape
+# Fragmented MP4 whose every moof carries the audio traf (and
+# its mdat segment) ahead of the video traf, ~4s fragments:
+# demux queues dozens of audio packets before the first video
+# packet -- user 2027-01-02 resume splice shape
 # (aPktsBeforeV=188, firstFrameMs=25473, audio gate crawling
-# 700ms per packet). First frame + total gate cap are asserted.
-# Built by box surgery (scripts/make-audiofirst-sample.cjs:
-# audio-only fragment spliced ahead of AV fragments, tfdt
-# shifted), NOT setpts+frag_duration: CI run 53284632383's
-# ffmpeg muxed that interleaved (aPktsBeforeV=0) while local
-# ffmpeg 9.1 gave 44 audio-first -- muxer interleaving is
-# version-dependent, box order is not.
+# 700ms per packet). CI opens it with startAt=8 (splice
+# presentation), like the user resume. First frame + total
+# gate cap are asserted. Built by box surgery
+# (scripts/make-audiofirst-sample.cjs reorders trafs + mdat
+# segments), NOT setpts+frag_duration (CI 53284632383 muxed
+# that interleaved) and NOT a separate audio-only moof ahead
+# (CI 53285331277: splice self-check passed, 174 audio
+# samples in the first moof, yet aPktsBeforeV=0 -- the CI mov
+# demuxer does not hand a lone audio fragment's packets over
+# before the first video packet; the user file has both
+# trafs in one moof, audio segment first).
 $fragaudiofirst = Join-Path $env:TEMP 'ci-sample-frag-audiofirst.mp4'
 $fragAudioAv = Join-Path $env:TEMP 'ci-sample-frag-audiofirst-av.mp4'
-$fragAudioOnly = Join-Path $env:TEMP 'ci-sample-frag-audiofirst-audio.mp4'
 # Long Chinese+Japanese filename (user 2026-12-30 打不开 log shape):
 # extension sits past char 80; must still open and play.
 $longName = Join-Path $env:TEMP 'TEST-001 一个很长很长的中文标题用来测试长文件名打开问题继续加长直到超过八十个字符仍然没有结束 - さくらみこ.mp4'
@@ -73,19 +77,21 @@ if (Test-Path $ffExe) {
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=30:size=1280x720:rate=30' -f lavfi -i 'sine=frequency=440:duration=30' -c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p -g 30 -c:a aac -shortest $bigmp4
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=60:size=640x360:rate=30' -f lavfi -i 'sine=frequency=440:duration=60' -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 30 -c:a aac -movflags frag_keyframe+empty_moov+default_base_moof -frag_duration 1000000 $fragmp4
   & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=60:size=640x360:rate=30' -f lavfi -i 'sine=frequency=440:duration=60' -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 30 -c:a aac -movflags frag_keyframe+empty_moov+default_base_moof+skip_trailer -frag_duration 1000000 $fragnomfra
-  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=20:size=640x360:rate=30' -f lavfi -i 'sine=frequency=440:duration=20' -map 0:v -map 1:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 30 -c:a aac -movflags frag_keyframe+empty_moov+default_base_moof+skip_trailer -frag_duration 4000000 $fragAudioAv
-  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:duration=4' -c:a aac -movflags frag_keyframe+empty_moov+default_base_moof+skip_trailer -frag_duration 10000000 $fragAudioOnly
-  # Splice audio fragment ahead of AV fragments (self-checks the
-  # audio-first shape, exits nonzero if not). Node from
-  # setup-node; packaged exe as node is the fallback.
+  # Keyframe interval = fragment length (4s) so each moof holds
+  # ~173 AAC samples; box surgery then puts the audio traf +
+  # segment ahead of video in every fragment.
+  & $ffExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=duration=20:size=640x360:rate=30' -f lavfi -i 'sine=frequency=440:duration=20' -map 0:v -map 1:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 120 -c:a aac -movflags frag_keyframe+empty_moov+default_base_moof+skip_trailer -frag_duration 4000000 $fragAudioAv
+  # Reorder trafs/segments audio-first (self-checks the shape,
+  # exits nonzero if not). Node from setup-node; packaged exe
+  # as node is the fallback.
   $audioFirstOk = $false
   $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
   if ($nodeCmd) {
-    & $nodeCmd.Source 'scripts/make-audiofirst-sample.cjs' $fragAudioAv $fragAudioOnly $fragaudiofirst 4
+    & $nodeCmd.Source 'scripts/make-audiofirst-sample.cjs' $fragAudioAv $fragaudiofirst
     $audioFirstOk = ($LASTEXITCODE -eq 0)
   } elseif ($pkgExe) {
     $env:ELECTRON_RUN_AS_NODE = '1'
-    & $pkgExe.FullName 'scripts/make-audiofirst-sample.cjs' $fragAudioAv $fragAudioOnly $fragaudiofirst 4
+    & $pkgExe.FullName 'scripts/make-audiofirst-sample.cjs' $fragAudioAv $fragaudiofirst
     $audioFirstOk = ($LASTEXITCODE -eq 0)
     Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
   }

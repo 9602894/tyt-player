@@ -284,6 +284,11 @@ describe('product identity + single ijkplayer kernel', () => {
     // IO block. D3D11VA device prewarms at init, off the
     // click path (codecs segment ~600ms first load).
     expect(native).toContain('gateDeadlineUs=w0+700000');
+    // Deadline is set ONCE (first gated packet), never reset
+    // per packet -- the set-once guard is what separates the
+    // total cap from the 700ms/packet crawl even if a future
+    // demuxer stops producing audio-first packet order.
+    expect(native).toContain('if(!gateOpen.load()&&gateDeadlineUs==0)gateDeadlineUs=w0+700000;');
     expect(native).toContain('gate expired: total cap reached');
     expect(native).not.toContain('av_gettime()-w0<700000');
     expect(native).toContain('aGateMs=');
@@ -298,14 +303,20 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(ps1).toContain('CI_FRAGAUDIOFIRST');
     // CI 53284632383: setpts+frag_duration sample muxed
     // interleaved on CI ffmpeg (aPktsBeforeV=0) though local
-    // ffmpeg 9.1 gave 44 audio-first. Sample is box-spliced
-    // (audio fragment ahead, tfdt shifted) with a generation
+    // ffmpeg 9.1 gave 44 audio-first. CI 53285331277: a
+    // separate audio-only moof spliced ahead also gave
+    // aPktsBeforeV=0 on the CI demuxer (lone audio fragment
+    // packets never reach the demux loop before video). The
+    // user shape is one moof with audio traf + mdat segment
+    // ahead of video, opened via resume splice (startAt=8);
+    // sample is box-reordered to that shape with a generation
     // self-check; never go back to muxer interleaving luck.
     const splice = read('scripts/make-audiofirst-sample.cjs');
     expect(ps1).toContain('make-audiofirst-sample.cjs');
     expect(ps1).not.toContain("setpts=PTS+4/TB");
-    expect(splice).toContain('first moof not audio-first');
+    expect(splice).toContain('audio traf first check failed');
     expect(splice).toContain('audioSamplesFirst=');
+    expect(ci).toContain("addon.load(files.fragaudiofirst, 'ijkplayer', 8, '')");
     expect(native).toContain('frag index yield startup-in-flight');
     expect(native).toContain('jsPrewarmIndex');
     expect(native).toContain('frag index prewarm start (idle, lowest priority)');
