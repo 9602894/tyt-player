@@ -331,6 +331,14 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('lavio.statsFrozen=true');
     expect(native).not.toContain('prefetchLocalRange(st,st.spliceOff,8*1024*1024,true)');
     expect(ci).toContain('afSplicePre > 0');
+    // CI 53288268054: splicePreBytes=0 was the previous
+    // (prewarm reopen, seekSec=0) load's timing line delivered
+    // after the fragaudiofirst mark, not a missing pre-read.
+    // Timing waits anchor on their own started line and
+    // waiters never resolve on lines before their mark.
+    expect(ci).toContain('lineIndexFrom(mark, afStarted)');
+    expect(ci).toContain('lineIndexFrom(mark, fnStarted)');
+    expect(ci).toContain('idx >= waiters[i].fromIndex');
     expect(native).toContain('dropAudioBeforeV');
     expect(native).toContain('hwdec device prewarm ok=');
     expect(native).toContain('ensureHwDevice()');
@@ -388,7 +396,7 @@ describe('product identity + single ijkplayer kernel', () => {
     expect(native).toContain('name,0,4096,nullptr');
     expect(native).not.toContain('name,0,1,nullptr');
     expect(ctl).toContain('Sync the display position to the actual frozen point');
-    expect(ci).toContain("'fragnomfra timing breakdown', mark");
+    expect(ci).toContain("'fragnomfra timing breakdown', lineIndexFrom(mark, fnStarted)");
   });
   it('保活 button after every 清空, main-process prune + persist', () => {
     const app = read('src/renderer/App.tsx');

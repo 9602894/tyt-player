@@ -25,20 +25,36 @@ const waiters = [];
 function onLine(line) {
   console.log(`[ci-player] cb ${line}`);
   lines.push(line);
+  const idx = lines.length - 1;
   for (let i = waiters.length - 1; i >= 0; i--) {
-    if (waiters[i].pred(line)) { const w = waiters.splice(i, 1)[0]; clearTimeout(w.timer); w.resolve(line); }
+    // A waiter must only resolve on lines at/after its mark:
+    // lines from the previous load can still be in flight in
+    // the tsfn queue when the next mark is taken.
+    if (idx >= waiters[i].fromIndex && waiters[i].pred(line)) { const w = waiters.splice(i, 1)[0]; clearTimeout(w.timer); w.resolve(line); }
   }
 }
 function waitFor(pred, ms, label, fromIndex = 0) {
   const hit = lines.slice(fromIndex).find(pred);
   if (hit) return Promise.resolve(hit);
   return new Promise((resolve, reject) => {
-    const w = { pred, resolve, timer: setTimeout(() => {
+    const w = { pred, resolve, fromIndex, timer: setTimeout(() => {
       const i = waiters.indexOf(w); if (i >= 0) waiters.splice(i, 1);
       reject(new Error(`timeout ${label}`));
     }, ms) };
     waiters.push(w);
   });
+}
+// Index of an exact line at/after a mark. The native side emits
+// 'step timing' immediately after 'started' for the same load,
+// so timing assertions anchor on the started line: a timing
+// line from the PREVIOUS load (seekSec=0, splicePreBytes=0)
+// can be delivered after the next mark is taken and was
+// mistaken for the splice load's timing (CI 53288268054:
+// splicePreBytes=0 total=58 avioReads=2 was the prewarm
+// reopen's timing, not fragaudiofirst's).
+function lineIndexFrom(fromIndex, exact) {
+  for (let i = fromIndex; i < lines.length; i++) if (lines[i] === exact) return i;
+  return fromIndex;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function parseKv(line) {
@@ -272,7 +288,7 @@ async function main() {
   // (stopOld/prefetch/openStartAt/find/codecs/firstVPkt/
   // firstAPkt/aPktsBeforeV/firstVFrame/firstRenderTry).
   const fnTiming = await waitFor((l) => l.startsWith('step timing '),
-    10000, 'fragnomfra timing breakdown', mark);
+    10000, 'fragnomfra timing breakdown', lineIndexFrom(mark, fnStarted));
   assert(fnTiming && /stopOld=\d+/.test(fnTiming) && /firstVPkt=\d+/.test(fnTiming)
     && /aPktsBeforeV=\d+/.test(fnTiming) && /firstVFrame=\d+/.test(fnTiming)
     && /aGateMs=\d+/.test(fnTiming) && /readBlockMs=\d+/.test(fnTiming)
@@ -397,7 +413,7 @@ async function main() {
   assert(afFirstMs >= 0 && afFirstMs < 3000,
     `fragaudiofirst firstFrameMs=${afFirstMs} ${afStarted}`);
   const afTiming = await waitFor((l) => l.startsWith('step timing '),
-    10000, 'fragaudiofirst timing breakdown', mark);
+    10000, 'fragaudiofirst timing breakdown', lineIndexFrom(mark, afStarted));
   const afPkts = Number(/aPktsBeforeV=(\d+)/.exec(afTiming)?.[1]);
   const afGateMs = Number(/aGateMs=(\d+)/.exec(afTiming)?.[1]);
   assert(afGateMs >= 0 && afGateMs <= 750,
